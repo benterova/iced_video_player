@@ -50,8 +50,6 @@ const LINEAR: u64 = 0;
 const INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 /// More buffers than a decoder has
 const MAX_SLOTS: usize = 40;
-/// Largest height that counts as standard definition, as in GStreamer
-const SD_HEIGHT: u32 = 576;
 
 /// The place for a video below a window
 pub struct Overlay {
@@ -59,7 +57,11 @@ pub struct Overlay {
     /// Shows frames as dmabufs. It stays off after the compositor refused one.
     usable: AtomicBool,
     shown: AtomicBool,
+    /// Why the last frame was not shown here
+    reason: Mutex<Option<String>>,
 }
+
+type Failure = Box<dyn std::error::Error>;
 
 impl std::fmt::Debug for Overlay {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -74,7 +76,6 @@ struct State {
     connection: Connection,
     queue: EventQueue<Events>,
     events: Events,
-    compositor: WlCompositor,
     dmabuf: Option<ZwpLinuxDmabufV1>,
     shm: WlShm,
     video: Layer,
@@ -153,18 +154,15 @@ impl Bounds {
     }
 }
 
-/// Whether the compositor will show the right colors. It is only told the size and the format, and takes BT.709 for
-/// high definition and BT.601 for the rest, both in the limited range.
-fn colors_match(info: &gst_video::VideoInfo) -> bool {
+/// Why the compositor would show wrong colors. It is only told the size and the format, and takes BT.709 for high
+/// definition and BT.601 for the rest, both in the limited range. To mix up these two changes the colors a little, which
+/// is no reason to copy each frame: decoders also claim BT.601 for videos that do not name their colors.
+fn wrong_colors(info: &gst_video::VideoInfo) -> Option<String> {
     use gst_video::{VideoColorMatrix::*, VideoColorRange};
     let color = info.colorimetry();
-    let matrix = match color.matrix() {
-        Bt709 => info.height() > SD_HEIGHT,
-        Bt601 => info.height() <= SD_HEIGHT,
-        Unknown => true,
-        _ => false,
-    };
-    matrix && color.range() != VideoColorRange::Range0_255
+    let known = matches!(color.matrix(), Bt709 | Bt601 | Unknown);
+    (!known || color.range() == VideoColorRange::Range0_255)
+        .then(|| format!("the compositor does not know the colors {color}"))
 }
 
 impl Overlay {
@@ -196,6 +194,11 @@ impl Overlay {
                     state: Mutex::new(state),
                     usable: AtomicBool::new(usable),
                     shown: AtomicBool::new(false),
+                    reason: Mutex::new(Some(if usable {
+                        "no frame yet".into()
+                    } else {
+                        "the compositor does not take NV12 dmabufs".into()
+                    })),
                 })
             }
             Err(err) => {
@@ -214,21 +217,37 @@ impl Overlay {
         self.shown.load(Ordering::SeqCst)
     }
 
+    /// Why frames are drawn in the window
+    pub fn reason(&self) -> Option<String> {
+        self.reason.lock().ok()?.clone()
+    }
+
     /// Show a frame. If this is `false`, it has to be drawn in the window.
     pub(crate) fn show(&self, sample: &gst::Sample) -> bool {
         #[cfg(not(feature = "shm-test"))]
         let show = State::show;
         #[cfg(feature = "shm-test")]
         let show = State::show_converted;
-        let shown = self.usable.load(Ordering::SeqCst)
-            && match show(&mut self.lock(), sample) {
-                Ok(shown) => shown,
-                Err(err) => {
-                    log::warn!("cannot show frames without copies: {err}");
-                    self.usable.store(false, Ordering::SeqCst);
-                    false
-                }
-            };
+        if !self.usable.load(Ordering::SeqCst) {
+            return false;
+        }
+        let result = show(&mut self.lock(), sample);
+        let reason = match result {
+            Ok(reason) => reason,
+            Err(err) => {
+                self.usable.store(false, Ordering::SeqCst);
+                Some(err.to_string())
+            }
+        };
+        let shown = reason.is_none();
+        let mut last = self.reason.lock().unwrap_or_else(|x| x.into_inner());
+        if *last != reason {
+            if let Some(reason) = &reason {
+                log::warn!("cannot show frames without copies: {reason}");
+            }
+            *last = reason;
+        }
+        drop(last);
         if shown {
             self.shown.store(true, Ordering::SeqCst);
         } else {
@@ -293,7 +312,7 @@ impl Layer {
 }
 
 impl State {
-    fn new(connection: Connection, parent: &WlSurface) -> Result<Self, Box<dyn std::error::Error>> {
+    fn new(connection: Connection, parent: &WlSurface) -> Result<Self, Failure> {
         let (globals, mut queue) = registry_queue_init::<Events>(&connection)?;
         let qh = queue.handle();
         let compositor: WlCompositor = globals.bind(&qh, 4..=6, ())?;
@@ -325,7 +344,6 @@ impl State {
             connection,
             queue,
             events,
-            compositor,
             dmabuf,
             shm,
             video,
@@ -356,24 +374,31 @@ impl State {
         }
     }
 
-    fn show(&mut self, sample: &gst::Sample) -> Result<bool, Box<dyn std::error::Error>> {
+    /// The result says why a frame has to be drawn in the window.
+    fn show(&mut self, sample: &gst::Sample) -> Result<Option<String>, Failure> {
         self.dispatch();
         let (Some(buffer), Some(caps)) = (sample.buffer_owned(), sample.caps()) else {
-            return Ok(false);
+            return Ok(Some("there is no frame".into()));
         };
         let info = gst_video::VideoInfo::from_caps(caps)?;
-        if !colors_match(&info) {
-            return Ok(false);
+        if let Some(reason) = wrong_colors(&info) {
+            return Ok(Some(reason));
         }
         let Some((key, planes)) = planes(&buffer, &info) else {
-            return Ok(false);
+            let memory = buffer.peek_memory(0);
+            let kind = memory
+                .allocator()
+                .map_or("unknown".into(), |x| x.memory_type().to_string());
+            return Ok(Some(format!(
+                "the frames are not in dmabufs but in memory of the kind {kind}, {caps}"
+            )));
         };
         let known = self.slots.iter().position(|x| x.key == key);
         if known.is_some_and(|x| self.slots[x].held.is_some())
             && self.current.as_ref() == Some(&key)
         {
             // The same frame again, after a pause
-            return Ok(true);
+            return Ok(None);
         }
         let slot = match known {
             Some(slot) => slot,
@@ -394,11 +419,11 @@ impl State {
         self.video.surface.commit();
         self.connection.flush()?;
         self.current = Some(key);
-        Ok(true)
+        Ok(None)
     }
 
     #[cfg(feature = "shm-test")]
-    fn show_converted(&mut self, sample: &gst::Sample) -> Result<bool, Box<dyn std::error::Error>> {
+    fn show_converted(&mut self, sample: &gst::Sample) -> Result<Option<String>, Failure> {
         self.dispatch();
         let info = gst_video::VideoInfo::from_caps(sample.caps().ok_or("no caps")?)?;
         let buffer = sample.buffer().ok_or("no buffer")?;
@@ -422,7 +447,7 @@ impl State {
             planes: Vec::new(),
             size,
         });
-        Ok(true)
+        Ok(None)
     }
 
     /// Make a buffer of the decoder known to the compositor, and wait for its answer
@@ -430,7 +455,7 @@ impl State {
         &mut self,
         key: Key,
         planes: &[(BorrowedFd<'_>, u32, u32)],
-    ) -> Result<usize, Box<dyn std::error::Error>> {
+    ) -> Result<usize, Failure> {
         let (Some(dmabuf), Some(modifier)) = (&self.dmabuf, self.modifier()) else {
             return Err("no support for dmabufs".into());
         };
@@ -507,7 +532,7 @@ impl State {
     }
 
     /// Subtitles come with each frame as pictures. They are shown together with the frame, by its commit.
-    fn show_subtitle(&mut self, frame: &gst::BufferRef) -> Result<(), Box<dyn std::error::Error>> {
+    fn show_subtitle(&mut self, frame: &gst::BufferRef) -> Result<(), Failure> {
         let composition = frame
             .meta::<gst_video::VideoOverlayCompositionMeta>()
             .map(|x| x.overlay_owned());
@@ -534,11 +559,7 @@ impl State {
         Ok(())
     }
 
-    fn shm_buffer(
-        &self,
-        pixels: &[u8],
-        (width, height): (u32, u32),
-    ) -> Result<WlBuffer, Box<dyn std::error::Error>> {
+    fn shm_buffer(&self, pixels: &[u8], (width, height): (u32, u32)) -> Result<WlBuffer, Failure> {
         let fd: OwnedFd = fs::memfd_create("subtitle", fs::MemfdFlags::CLOEXEC)?;
         fs::ftruncate(&fd, pixels.len() as u64)?;
         let mut done = 0;
@@ -808,10 +829,10 @@ mod tests {
                 .build()
                 .unwrap()
         };
-        assert!(colors_match(&info(1080, "bt709")));
-        assert!(colors_match(&info(480, "bt601")));
-        assert!(!colors_match(&info(1080, "bt601")));
-        assert!(!colors_match(&info(1080, "bt2020")));
-        assert!(!colors_match(&info(480, "1:4:0:0")));
+        assert_eq!(wrong_colors(&info(1080, "bt709")), None);
+        assert_eq!(wrong_colors(&info(480, "bt601")), None);
+        assert_eq!(wrong_colors(&info(1080, "bt601")), None);
+        assert!(wrong_colors(&info(1080, "bt2020")).is_some());
+        assert!(wrong_colors(&info(480, "1:4:0:0")).is_some());
     }
 }

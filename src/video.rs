@@ -564,6 +564,18 @@ impl Video {
         self.read().overlaid()
     }
 
+    /// Why the frames are copied and drawn in the window, if they are
+    pub fn copy_reason(&self) -> Option<String> {
+        #[cfg(feature = "wayland")]
+        return match self.read().overlay() {
+            Some(overlay) => (!overlay.shown())
+                .then(|| overlay.reason().unwrap_or_else(|| "no frame yet".into())),
+            None => Some("there is no place below the window".into()),
+        };
+        #[cfg(not(feature = "wayland"))]
+        Some("built without Wayland".into())
+    }
+
     pub fn has_video(&self) -> bool {
         self.read().has_video
     }
