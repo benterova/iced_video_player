@@ -16,7 +16,7 @@ exclude = [".media/test.mp4"]
 [dependencies]
 gstreamer = "0.25"
 gstreamer-app = { version = "0.25", features = ["v1_24"] }
-gstreamer-video = "0.25"
+gstreamer-video = { version = "0.25", features = ["v1_24"] }
 gstreamer-base = "0.25"                                                                                # basesrc
 gstreamer-pbutils = "0.25"
 glib = "0.22"                                                                                          # gobject traits and error type

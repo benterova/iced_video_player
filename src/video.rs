@@ -49,7 +49,18 @@ fn is_valid_framerate(framerate: f64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_valid_framerate;
+    use super::{frame_info, gst, gst_video, is_valid_framerate};
+
+    #[test]
+    fn caps_of_dmabufs_are_understood() {
+        gst::init().unwrap();
+        let caps: gst::Caps = "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=NV12,width=1920,height=1080,framerate=24/1"
+            .parse()
+            .unwrap();
+        let info = frame_info(&caps).unwrap();
+        assert_eq!(info.format(), gst_video::VideoFormat::Nv12);
+        assert_eq!((info.width(), info.height()), (1920, 1080));
+    }
 
     #[test]
     fn variable_framerate_is_valid() {
@@ -62,6 +73,18 @@ mod tests {
         assert!(!is_valid_framerate(f64::INFINITY));
         assert!(!is_valid_framerate(-1.0));
     }
+}
+
+/// Caps of dmabufs name their format in another way. Only buffers with plain lines are asked for.
+pub(crate) fn frame_info(caps: &gst::CapsRef) -> Option<gst_video::VideoInfo> {
+    match gst_video::VideoInfo::from_caps(caps) {
+        Ok(info) if info.format() != gst_video::VideoFormat::DmaDrm => return Some(info),
+        _ => {}
+    }
+    gst_video::VideoInfoDmaDrm::from_caps(caps)
+        .ok()?
+        .to_video_info()
+        .ok()
 }
 
 #[derive(Debug)]
@@ -81,7 +104,7 @@ impl Frame {
     }
     /// Map the frame with the strides that its buffer really has. Decoders in hardware align them.
     pub fn planes(&self) -> Option<gst_video::VideoFrameRef<&gst::BufferRef>> {
-        let info = gst_video::VideoInfo::from_caps(self.0.caps()?).ok()?;
+        let info = frame_info(self.0.caps()?)?;
         gst_video::VideoFrameRef::from_buffer_ref_readable(self.0.buffer()?, &info).ok()
     }
 }
@@ -338,7 +361,7 @@ impl Video {
                     let size = query
                         .get()
                         .0
-                        .and_then(|x| gst_video::VideoInfo::from_caps(x).ok())
+                        .and_then(frame_info)
                         .map_or(0, |x| x.size() as u32);
                     query.add_allocation_pool(None::<&gst::BufferPool>, size, 4, 0);
                     true
@@ -407,6 +430,7 @@ impl Video {
 
         let worker = std::thread::spawn(move || {
             let mut clear_subtitles_at = None;
+            let mut logged = false;
 
             while alive_ref.load(Ordering::Acquire) {
                 match (|| -> Result<(), gst::FlowError> {
@@ -426,6 +450,18 @@ impl Video {
                         .map_err(|_| gst::FlowError::Error)? = Instant::now();
 
                     let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
+                    if !logged {
+                        logged = true;
+                        let memory = (buffer.n_memory() > 0).then(|| buffer.peek_memory(0));
+                        log::info!(
+                            "frames come as {:?} in memory of the kind {:?}, with a video meta: {}",
+                            sample.caps().map(ToString::to_string),
+                            memory
+                                .and_then(|x| x.allocator())
+                                .map(|x| x.memory_type().to_string()),
+                            buffer.meta::<gst_video::VideoMeta>().is_some()
+                        );
+                    }
                     let pts = buffer.pts().unwrap_or_default();
                     {
                         let mut frame_guard =
@@ -765,7 +801,7 @@ fn with_subtitles(sample: gst::Sample) -> gst::Sample {
         return sample;
     };
     let blended = (|| {
-        let info = gst_video::VideoInfo::from_caps(sample.caps()?).ok()?;
+        let info = frame_info(sample.caps()?)?;
         // The decoder still needs the original
         let mut buffer = sample.buffer()?.copy_deep().ok()?;
         let mut frame =

@@ -380,7 +380,7 @@ impl State {
         let (Some(buffer), Some(caps)) = (sample.buffer_owned(), sample.caps()) else {
             return Ok(Some("there is no frame".into()));
         };
-        let info = gst_video::VideoInfo::from_caps(caps)?;
+        let info = crate::video::frame_info(caps).ok_or("unknown caps")?;
         if let Some(reason) = wrong_colors(&info) {
             return Ok(Some(reason));
         }
@@ -425,7 +425,8 @@ impl State {
     #[cfg(feature = "shm-test")]
     fn show_converted(&mut self, sample: &gst::Sample) -> Result<Option<String>, Failure> {
         self.dispatch();
-        let info = gst_video::VideoInfo::from_caps(sample.caps().ok_or("no caps")?)?;
+        let info =
+            crate::video::frame_info(sample.caps().ok_or("no caps")?).ok_or("unknown caps")?;
         let buffer = sample.buffer().ok_or("no buffer")?;
         let size = (info.width(), info.height());
         let mut pixels = {
