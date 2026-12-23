@@ -24,6 +24,12 @@ log = "0.4"
 thiserror = "2"
 url = "2"                                                                                              # media uri
 html-escape = "0.2.13"
+gstreamer-allocators = { version = "0.25", optional = true }
+raw-window-handle = { version = "0.6", optional = true }
+rustix = { version = "1", features = ["fs"], optional = true }
+wayland-backend = { version = "0.3", features = ["client_system"], optional = true }
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols = { version = "0.32", features = ["client"], optional = true }
 iced_wgpu = { git = "https://github.com/pop-os/libcosmic", default-features = false, optional = true }
 
 [dependencies.libcosmic]
@@ -37,6 +43,17 @@ env_logger = "0.11"
 [features]
 default = ["wgpu"]
 wgpu = ["libcosmic/wgpu", "iced_wgpu"]
+# Shows the frames through shared memory instead of dmabufs, to test the overlay without a decoder in hardware
+shm-test = ["wayland"]
+wayland = [
+    "gstreamer-allocators",
+    "libcosmic/wayland",
+    "raw-window-handle",
+    "rustix",
+    "wayland-backend",
+    "wayland-client",
+    "wayland-protocols",
+]
 
 [package.metadata.nix]
 systems = ["x86_64-linux"]

@@ -34,10 +34,15 @@
 //!
 //! You can programmatically control the video (e.g., seek, pause, loop, grab thumbnails) by accessing various methods on [`Video`].
 
+#[cfg(feature = "wayland")]
+mod overlay;
 #[cfg(feature = "wgpu")]
 mod pipeline;
 mod video;
 mod video_player;
+
+#[cfg(feature = "wayland")]
+pub use overlay::Overlay;
 
 pub use gstreamer as gst;
 pub use gstreamer_app as gst_app;

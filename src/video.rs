@@ -86,6 +86,9 @@ impl Frame {
     }
 }
 
+#[cfg(feature = "wayland")]
+pub(crate) type OverlaySlot = Arc<Mutex<Option<Arc<crate::overlay::Overlay>>>>;
+
 #[derive(Debug)]
 pub(crate) struct Internal {
     pub(crate) id: u64,
@@ -116,6 +119,11 @@ pub(crate) struct Internal {
 
     pub(crate) subtitle_text: Arc<Mutex<Option<String>>>,
     pub(crate) upload_text: Arc<AtomicBool>,
+
+    #[cfg(feature = "wayland")]
+    pub(crate) overlay: OverlaySlot,
+    /// Whether the window was told that the overlay is in use
+    pub(crate) overlay_reported: bool,
 
     #[cfg(not(feature = "wgpu"))]
     pub(crate) handle_opt: Option<img::Handle>,
@@ -207,6 +215,19 @@ impl Internal {
         }
     }
 
+    #[cfg(feature = "wayland")]
+    pub(crate) fn overlay(&self) -> Option<Arc<crate::overlay::Overlay>> {
+        self.overlay.lock().ok()?.clone()
+    }
+
+    /// Whether the frames are shown below the window now
+    pub(crate) fn overlaid(&self) -> bool {
+        #[cfg(feature = "wayland")]
+        return self.overlay().is_some_and(|x| x.shown());
+        #[cfg(not(feature = "wayland"))]
+        false
+    }
+
     pub(crate) fn paused(&self) -> bool {
         self.source.state(gst::ClockTime::ZERO).1 == gst::State::Paused
     }
@@ -233,12 +254,23 @@ impl Drop for Video {
     fn drop(&mut self) {
         let inner = self.0.get_mut().expect("failed to lock");
 
+        inner.alive.store(false, Ordering::SeqCst);
+        #[cfg(feature = "wayland")]
+        {
+            // The decoder needs its frames back before it stops
+            if let Some(worker) = inner.worker.take() {
+                worker.join().expect("failed to stop video thread");
+            }
+            if let Some(overlay) = inner.overlay() {
+                overlay.hide();
+            }
+        }
+
         inner
             .source
             .set_state(gst::State::Null)
             .expect("failed to set state");
 
-        inner.alive.store(false, Ordering::SeqCst);
         if let Some(worker) = inner.worker.take() {
             worker.join().expect("failed to stop video thread");
         }
@@ -300,6 +332,15 @@ impl Video {
             gst_app::AppSinkCallbacks::builder()
                 .propose_allocation(|_, query| {
                     query.add_allocation_meta::<gst_video::VideoMeta>(None);
+                    // Subtitles are only left out of the frames if the caps allow it
+                    query.add_allocation_meta::<gst_video::VideoOverlayCompositionMeta>(None);
+                    // Frames stay in use while they are on the screen. The decoder should have more of them.
+                    let size = query
+                        .get()
+                        .0
+                        .and_then(|x| gst_video::VideoInfo::from_caps(x).ok())
+                        .map_or(0, |x| x.size() as u32);
+                    query.add_allocation_pool(None::<&gst::BufferPool>, size, 4, 0);
                     true
                 })
                 .build(),
@@ -359,6 +400,10 @@ impl Video {
         let upload_text_ref = Arc::clone(&upload_text);
 
         let pipeline_ref = pipeline.clone();
+        #[cfg(feature = "wayland")]
+        let overlay = OverlaySlot::default();
+        #[cfg(feature = "wayland")]
+        let overlay_ref = Arc::clone(&overlay);
 
         let worker = std::thread::spawn(move || {
             let mut clear_subtitles_at = None;
@@ -368,11 +413,11 @@ impl Video {
                     let sample =
                         if pipeline_ref.state(gst::ClockTime::ZERO).1 != gst::State::Playing {
                             video_sink
-                                .try_pull_preroll(gst::ClockTime::from_mseconds(16))
+                                .try_pull_preroll(gst::ClockTime::from_mseconds(50))
                                 .ok_or(gst::FlowError::Eos)?
                         } else {
                             video_sink
-                                .try_pull_sample(gst::ClockTime::from_mseconds(16))
+                                .try_pull_sample(gst::ClockTime::from_mseconds(100))
                                 .ok_or(gst::FlowError::Eos)?
                         };
 
@@ -385,7 +430,17 @@ impl Video {
                     {
                         let mut frame_guard =
                             frame_ref.lock().map_err(|_| gst::FlowError::Error)?;
-                        *frame_guard = Frame(sample);
+                        #[cfg(feature = "wayland")]
+                        let overlay = overlay_ref.lock().ok().and_then(|x| x.clone());
+                        #[cfg(feature = "wayland")]
+                        let shown = overlay.is_some_and(|x| x.show(&sample));
+                        #[cfg(not(feature = "wayland"))]
+                        let shown = false;
+                        *frame_guard = if shown {
+                            Frame::new()
+                        } else {
+                            Frame(with_subtitles(sample))
+                        };
                     }
 
                     upload_frame_ref.swap(true, Ordering::SeqCst);
@@ -426,6 +481,14 @@ impl Video {
                 })() {
                     Ok(()) => {}
                     Err(gst::FlowError::Eos) => {
+                        #[cfg(feature = "wayland")]
+                        if let Some(overlay) = overlay_ref.lock().ok().and_then(|x| x.clone()) {
+                            overlay.dispatch();
+                        }
+                        if has_video && video_sink.is_eos() {
+                            // There is nothing to wait for
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
                         if !has_video {
                             // Simulate frame upload when there is no video stream
                             upload_frame_ref.swap(true, Ordering::SeqCst);
@@ -469,6 +532,10 @@ impl Video {
             subtitle_text,
             upload_text,
 
+            #[cfg(feature = "wayland")]
+            overlay,
+            overlay_reported: false,
+
             #[cfg(not(feature = "wgpu"))]
             handle_opt: None,
         })))
@@ -484,6 +551,17 @@ impl Video {
 
     pub(crate) fn get_mut(&mut self) -> impl DerefMut<Target = Internal> + '_ {
         self.0.get_mut().expect("lock")
+    }
+
+    /// Show the frames on an overlay below the window if the decoder and the compositor can do that.
+    #[cfg(feature = "wayland")]
+    pub fn set_overlay(&mut self, overlay: Option<Arc<crate::overlay::Overlay>>) {
+        *self.get_mut().overlay.lock().expect("lock") = overlay;
+    }
+
+    /// Whether the frames are shown below the window. The window has to be transparent there.
+    pub fn overlaid(&self) -> bool {
+        self.read().overlaid()
     }
 
     pub fn has_video(&self) -> bool {
@@ -663,6 +741,33 @@ impl Video {
 
         out
     }
+}
+
+/// Draw the subtitles that came with a frame into it
+fn with_subtitles(sample: gst::Sample) -> gst::Sample {
+    let Some(composition) = sample
+        .buffer()
+        .and_then(|x| x.meta::<gst_video::VideoOverlayCompositionMeta>())
+        .map(|x| x.overlay_owned())
+    else {
+        return sample;
+    };
+    let blended = (|| {
+        let info = gst_video::VideoInfo::from_caps(sample.caps()?).ok()?;
+        // The decoder still needs the original
+        let mut buffer = sample.buffer()?.copy_deep().ok()?;
+        let mut frame =
+            gst_video::VideoFrameRef::from_buffer_ref_writable(buffer.get_mut()?, &info).ok()?;
+        composition.blend(&mut frame).ok()?;
+        drop(frame);
+        Some(
+            gst::Sample::builder()
+                .buffer(&buffer)
+                .caps(&sample.caps_owned()?)
+                .build(),
+        )
+    })();
+    blended.unwrap_or(sample)
 }
 
 pub(crate) fn yuv_to_rgba(

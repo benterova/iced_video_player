@@ -197,17 +197,49 @@ where
 }
 
 /// When the frame after the current one should be there. Drawing more often than the video has frames is wasted.
-fn next_redraw(inner: &crate::video::Internal) -> Instant {
+fn next_redraw(inner: &crate::video::Internal, report: Duration, hidden: bool) -> Instant {
     let now = Instant::now();
     let soon = now + Duration::from_millis(4);
     if inner.framerate < 1.0 || !inner.has_video {
         return now + Duration::from_millis(if inner.has_video { 16 } else { 64 });
+    }
+    if inner.overlaid() && !report.is_zero() {
+        // The window has nothing to do for a frame. Only its messages and reports are left.
+        return now + if hidden { report * 2 } else { report };
     }
     let interval = Duration::from_secs_f64(1.0 / (inner.framerate * inner.speed.abs().max(0.1)));
     inner
         .last_frame_time
         .lock()
         .map_or(soon, |x| (*x + interval).max(soon))
+}
+
+/// Black around a video that is below the window
+#[cfg(feature = "wayland")]
+fn draw_bars<Renderer: advanced::Renderer>(
+    renderer: &mut Renderer,
+    bounds: iced::Rectangle,
+    video: crate::overlay::Bounds,
+) {
+    let (left, top) = (video.x as f32, video.y as f32);
+    let (right, bottom) = (left + video.width as f32, top + video.height as f32);
+    let (end_x, end_y) = (bounds.x + bounds.width, bounds.y + bounds.height);
+    for (x0, y0, x1, y1) in [
+        (bounds.x, bounds.y, end_x, top),
+        (bounds.x, bottom, end_x, end_y),
+        (bounds.x, top, left, bottom),
+        (right, top, end_x, bottom),
+    ] {
+        if x1 - x0 >= 0.5 && y1 - y0 >= 0.5 {
+            renderer.fill_quad(
+                advanced::renderer::Quad {
+                    bounds: iced::Rectangle::new([x0, y0].into(), [x1 - x0, y1 - y0].into()),
+                    ..Default::default()
+                },
+                iced::Color::BLACK,
+            );
+        }
+    }
 }
 
 impl<'a, Message, Theme, Renderer> Widget<Message, Theme, Renderer>
@@ -296,6 +328,16 @@ where
             inner.set_av_offset(Instant::now() - last_frame_time);
         }
 
+        #[cfg(feature = "wayland")]
+        if let Some(overlay) = inner.overlay() {
+            let place = crate::overlay::Bounds::new(drawing_bounds);
+            overlay.set_bounds(place);
+            if overlay.shown() {
+                draw_bars(renderer, bounds, place);
+                return;
+            }
+        }
+
         #[cfg(feature = "wgpu")]
         renderer.draw_primitive(
             drawing_bounds,
@@ -359,6 +401,15 @@ where
         _viewport: &iced::Rectangle,
     ) {
         let mut inner = self.video.write();
+
+        let overlaid = inner.overlaid();
+        if overlaid != inner.overlay_reported {
+            // What is around the video has to change
+            if let Some(on_new_frame) = self.on_new_frame.clone() {
+                inner.overlay_reported = overlaid;
+                shell.publish(on_new_frame);
+            }
+        }
 
         if let iced::Event::Window(iced::window::Event::RedrawRequested(_)) = event {
             if inner.restart_stream || (!inner.is_eos && !inner.paused()) {
@@ -460,10 +511,16 @@ where
                     }
                 }
 
-                shell.request_redraw_at(iced::window::RedrawRequest::At(next_redraw(&inner)));
+                shell.request_redraw_at(iced::window::RedrawRequest::At(next_redraw(
+                    &inner,
+                    self.new_frame_interval,
+                    self.mouse_hidden,
+                )));
             } else {
                 // A frame can still arrive after a seek
-                let wait = if inner.upload_frame.load(Ordering::SeqCst) {
+                let wait = if inner.overlaid() {
+                    1000
+                } else if inner.upload_frame.load(Ordering::SeqCst) {
                     0
                 } else {
                     100
