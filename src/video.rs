@@ -284,15 +284,17 @@ impl Drop for Video {
             if let Some(worker) = inner.worker.take() {
                 worker.join().expect("failed to stop video thread");
             }
+            if let Ok(mut frame) = inner.frame.lock() {
+                *frame = Frame::new();
+            }
             if let Some(overlay) = inner.overlay() {
                 overlay.hide();
             }
         }
 
-        inner
-            .source
-            .set_state(gst::State::Null)
-            .expect("failed to set state");
+        if let Err(err) = inner.source.set_state(gst::State::Null) {
+            log::error!("failed to stop the video: {err}");
+        }
 
         if let Some(worker) = inner.worker.take() {
             worker.join().expect("failed to stop video thread");

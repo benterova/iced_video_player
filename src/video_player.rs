@@ -33,6 +33,7 @@ where
     width: iced::Length,
     height: iced::Length,
     mouse_hidden: bool,
+    alone: bool,
     on_duration_changed: Option<Box<dyn Fn(Duration) -> Message + 'a>>,
     on_end_of_stream: Option<Message>,
     on_new_frame: Option<Message>,
@@ -58,6 +59,7 @@ where
             width: iced::Length::Shrink,
             height: iced::Length::Shrink,
             mouse_hidden: false,
+            alone: false,
             on_duration_changed: None,
             on_end_of_stream: None,
             on_new_frame: None,
@@ -155,6 +157,11 @@ where
             on_error: Some(Box::new(on_error)),
             ..self
         }
+    }
+
+    /// Whether nothing is drawn over the video. This saves work if the video is on an overlay.
+    pub fn alone(self, alone: bool) -> Self {
+        VideoPlayer { alone, ..self }
     }
 
     /// Send the message of `on_new_frame` only once in this time. The video is drawn without it, too.
@@ -331,7 +338,7 @@ where
         #[cfg(feature = "wayland")]
         if let Some(overlay) = inner.overlay() {
             let place = crate::overlay::Bounds::new(drawing_bounds);
-            overlay.set_bounds(place);
+            overlay.set_bounds(place, self.alone);
             if overlay.shown() {
                 draw_bars(renderer, bounds, place);
                 return;

@@ -81,13 +81,28 @@ struct State {
     video: Layer,
     /// A child of the video, so that its position follows the frames
     text: Layer,
+    parent: WlSurface,
     slots: Vec<Slot>,
     current: Option<Key>,
     bounds: Bounds,
     size: (u32, u32),
+    /// Whether the video covers the window
+    above: bool,
+    counts: Counts,
     /// Number of the subtitle that is shown
     subtitle: Option<(u32, Bounds, WlBuffer)>,
 }
+
+/// What the first frames cost, for the log
+#[derive(Default)]
+struct Counts {
+    frames: u32,
+    imports: u32,
+    draws: u32,
+}
+
+/// Number of frames after which the counts are logged, once for each video
+const COUNTED_FRAMES: u32 = 300;
 
 struct Layer {
     surface: WlSurface,
@@ -264,8 +279,11 @@ impl Overlay {
     }
 
     /// Move the video. It gets there when the window is drawn.
-    pub(crate) fn set_bounds(&self, bounds: Bounds) {
-        self.lock().set_bounds(bounds);
+    ///
+    /// If the window has nothing to show over the video, the video goes above it. Then the compositor does not have to
+    /// blend an empty window over each frame. Fingers and pointers reach the window either way.
+    pub(crate) fn set_bounds(&self, bounds: Bounds, alone: bool) {
+        self.lock().set_bounds(bounds, alone);
     }
 
     /// Give buffers back that the compositor no longer needs
@@ -348,10 +366,13 @@ impl State {
             shm,
             video,
             text,
+            parent: parent.clone(),
             slots: Vec::new(),
             current: None,
             bounds: Bounds::default(),
             size: (0, 0),
+            above: false,
+            counts: Counts::default(),
             subtitle: None,
         })
     }
@@ -404,22 +425,36 @@ impl State {
             Some(slot) => slot,
             None => self.import(key.clone(), &planes)?,
         };
-        if self.size != key.size {
-            self.size = key.size;
-            if self.bounds == Bounds::default() {
-                // Until the window is drawn for the first time
-                self.bounds.width = self.size.0 as i32;
-                self.bounds.height = self.size.1 as i32;
-                self.place();
-            }
-        }
+        self.set_size(key.size);
         self.show_subtitle(&buffer)?;
         self.video.show(&self.slots[slot].buffer);
         self.slots[slot].held = Some(buffer);
         self.video.surface.commit();
         self.connection.flush()?;
         self.current = Some(key);
+        self.count();
         Ok(None)
+    }
+
+    fn set_size(&mut self, size: (u32, u32)) {
+        self.size = size;
+        if self.bounds == Bounds::default() {
+            // Until the window is drawn for the first time. An empty size would end the connection.
+            self.bounds.width = size.0 as i32;
+            self.bounds.height = size.1 as i32;
+            self.place();
+        }
+    }
+
+    fn count(&mut self) {
+        self.counts.frames += 1;
+        if self.counts.frames == COUNTED_FRAMES {
+            let Counts { imports, draws, .. } = self.counts;
+            log::info!(
+                "{COUNTED_FRAMES} frames took {imports} new buffers, and the window was drawn {draws} times; the video is {} it",
+                if self.above { "above" } else { "below" }
+            );
+        }
     }
 
     #[cfg(feature = "shm-test")]
@@ -434,10 +469,7 @@ impl State {
             crate::video::yuv_to_rgba(&frame, size.0, size.1, 1).ok_or("no pixels")?
         };
         pixels.chunks_exact_mut(4).for_each(|x| x.swap(0, 2));
-        if self.size != size {
-            self.size = size;
-            self.place();
-        }
+        self.set_size(size);
         self.show_subtitle(buffer)?;
         let buffer = self.shm_buffer(&pixels, size)?;
         self.video.show(&buffer);
@@ -448,6 +480,8 @@ impl State {
             planes: Vec::new(),
             size,
         });
+        self.counts.imports += 1;
+        self.count();
         Ok(None)
     }
 
@@ -480,6 +514,7 @@ impl State {
         );
         self.queue.roundtrip(&mut self.events)?;
         params.destroy();
+        self.counts.imports += 1;
         let Some(buffer) = self.events.created.take() else {
             return Err(format!(
                 "the compositor refused a buffer of {}x{}, {:?}",
@@ -499,7 +534,20 @@ impl State {
         Ok(self.slots.len() - 1)
     }
 
-    fn set_bounds(&mut self, bounds: Bounds) {
+    fn set_bounds(&mut self, bounds: Bounds, alone: bool) {
+        self.counts.draws += 1;
+        // An empty surface above the window covers nothing, but wait for the first frame to keep the order simple
+        let above = alone && self.current.is_some();
+        if self.above != above {
+            self.above = above;
+            if above {
+                self.video.subsurface.place_above(&self.parent);
+            } else {
+                self.video.subsurface.place_below(&self.parent);
+            }
+            // Takes effect with the next commit of the window, which is being drawn now
+            let _ = self.connection.flush();
+        }
         if self.bounds == bounds {
             return;
         }
@@ -593,6 +641,7 @@ impl State {
             buffer.destroy();
         }
         self.current = None;
+        self.counts = Counts::default();
         for slot in self.slots.drain(..) {
             slot.buffer.destroy();
         }
