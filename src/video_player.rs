@@ -1,8 +1,8 @@
 use crate::{gst, gst_pbutils, video::Video};
 use cosmic::iced::{
-    self,
-    advanced::{self, layout, widget, Widget},
-    mouse, Element,
+    self, Element,
+    advanced::{self, Widget, layout, widget},
+    mouse,
 };
 use gstreamer_app::prelude::*;
 use log::error;
@@ -36,6 +36,7 @@ where
     on_duration_changed: Option<Box<dyn Fn(Duration) -> Message + 'a>>,
     on_end_of_stream: Option<Message>,
     on_new_frame: Option<Message>,
+    new_frame_interval: Duration,
     on_subtitle_text: Option<Box<dyn Fn(Option<String>) -> Message + 'a>>,
     on_error: Option<Box<dyn Fn(glib::Error) -> Message + 'a>>,
     on_missing_plugin: Option<Box<dyn Fn(gst::Message) -> Message + 'a>>,
@@ -60,6 +61,7 @@ where
             on_duration_changed: None,
             on_end_of_stream: None,
             on_new_frame: None,
+            new_frame_interval: Duration::ZERO,
             on_subtitle_text: None,
             on_error: None,
             on_missing_plugin: None,
@@ -155,6 +157,14 @@ where
         }
     }
 
+    /// Send the message of `on_new_frame` only once in this time. The video is drawn without it, too.
+    pub fn new_frame_interval(self, new_frame_interval: Duration) -> Self {
+        VideoPlayer {
+            new_frame_interval,
+            ..self
+        }
+    }
+
     pub fn on_missing_plugin<F>(self, on_missing_plugin: F) -> Self
     where
         F: 'a + Fn(gst::Message) -> Message,
@@ -184,6 +194,20 @@ where
             ..self
         }
     }
+}
+
+/// When the frame after the current one should be there. Drawing more often than the video has frames is wasted.
+fn next_redraw(inner: &crate::video::Internal) -> Instant {
+    let now = Instant::now();
+    let soon = now + Duration::from_millis(4);
+    if inner.framerate < 1.0 || !inner.has_video {
+        return now + Duration::from_millis(if inner.has_video { 16 } else { 64 });
+    }
+    let interval = Duration::from_secs_f64(1.0 / (inner.framerate * inner.speed.abs().max(0.1)));
+    inner
+        .last_frame_time
+        .lock()
+        .map_or(soon, |x| (*x + interval).max(soon))
 }
 
 impl<'a, Message, Theme, Renderer> Widget<Message, Theme, Renderer>
@@ -293,15 +317,17 @@ where
                         Ok(frame) => Some(frame),
                         Err(_err) => None,
                     };
-                    if let Some(yuv_data) = yuv_data_opt.as_ref().and_then(|d| d.readable()) {
+                    if let Some(yuv_data) = yuv_data_opt.as_ref().and_then(|d| d.planes()) {
                         //TODO: convert on worker thread?
-                        let rgba_data =
-                            yuv_to_rgba(&yuv_data, inner.width as _, inner.height as _, 1);
-                        opt = Some(advanced::image::Handle::from_rgba(
-                            inner.width as _,
-                            inner.height as _,
-                            rgba_data,
-                        ))
+                        opt = yuv_to_rgba(&yuv_data, inner.width as _, inner.height as _, 1).map(
+                            |rgba| {
+                                advanced::image::Handle::from_rgba(
+                                    inner.width as _,
+                                    inner.height as _,
+                                    rgba,
+                                )
+                            },
+                        );
                     };
                 }
                 inner.handle_opt = opt;
@@ -415,8 +441,12 @@ where
 
                 if !inner.redrawing.load(Ordering::SeqCst)
                     && inner.upload_frame.load(Ordering::SeqCst)
+                    && !inner
+                        .last_report
+                        .is_some_and(|x| x.elapsed() < self.new_frame_interval)
                 {
                     if let Some(on_new_frame) = self.on_new_frame.clone() {
+                        inner.last_report = Some(Instant::now());
                         inner.redrawing.store(true, Ordering::SeqCst);
                         shell.publish(on_new_frame);
                     }
@@ -430,10 +460,16 @@ where
                     }
                 }
 
-                shell.request_redraw();
+                shell.request_redraw_at(iced::window::RedrawRequest::At(next_redraw(&inner)));
             } else {
+                // A frame can still arrive after a seek
+                let wait = if inner.upload_frame.load(Ordering::SeqCst) {
+                    0
+                } else {
+                    100
+                };
                 shell.request_redraw_at(iced::window::RedrawRequest::At(
-                    Instant::now() + Duration::from_millis(32),
+                    Instant::now() + Duration::from_millis(wait),
                 ));
             }
         }

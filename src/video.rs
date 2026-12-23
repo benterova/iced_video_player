@@ -3,6 +3,8 @@ use cosmic::iced::widget::image as img;
 use gstreamer as gst;
 use gstreamer_app as gst_app;
 use gstreamer_app::prelude::*;
+use gstreamer_video as gst_video;
+use gstreamer_video::prelude::*;
 use std::num::NonZeroU8;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -77,8 +79,10 @@ impl Frame {
             None
         }
     }
-    pub fn readable(&self) -> Option<gst::BufferMap<gst::buffer::Readable>> {
-        self.0.buffer().map(|x| x.map_readable().ok()).flatten()
+    /// Map the frame with the strides that its buffer really has. Decoders in hardware align them.
+    pub fn planes(&self) -> Option<gst_video::VideoFrameRef<&gst::BufferRef>> {
+        let info = gst_video::VideoInfo::from_caps(self.0.caps()?).ok()?;
+        gst_video::VideoFrameRef::from_buffer_ref_readable(self.0.buffer()?, &info).ok()
     }
 }
 
@@ -102,6 +106,7 @@ pub(crate) struct Internal {
     pub(crate) frame: Arc<Mutex<Frame>>,
     pub(crate) upload_frame: Arc<AtomicBool>,
     pub(crate) redrawing: Arc<AtomicBool>,
+    pub(crate) last_report: Option<Instant>,
     pub(crate) last_frame_time: Arc<Mutex<Instant>>,
     pub(crate) looping: bool,
     pub(crate) is_eos: bool,
@@ -290,6 +295,16 @@ impl Video {
 
         let pad = video_sink.pads().first().cloned().unwrap();
 
+        // Without this promise a decoder in hardware has to copy each frame to get rid of its strides.
+        video_sink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .propose_allocation(|_, query| {
+                    query.add_allocation_meta::<gst_video::VideoMeta>(None);
+                    true
+                })
+                .build(),
+        );
+
         pipeline.set_state(gst::State::Playing)?;
 
         // wait for up to 5 seconds until the decoder gets the source capabilities
@@ -443,6 +458,7 @@ impl Video {
             frame,
             upload_frame,
             redrawing: Arc::new(AtomicBool::new(false)),
+            last_report: None,
             last_frame_time,
             looping: false,
             is_eos: false,
@@ -629,12 +645,13 @@ impl Video {
                         std::hint::spin_loop();
                     }
                     let frame_guard = inner.frame.lock().map_err(|_| Error::Lock)?;
-                    let frame = frame_guard.readable().ok_or(Error::Lock)?;
+                    let frame = frame_guard.planes().ok_or(Error::Lock)?;
 
                     Ok(img::Handle::from_rgba(
                         inner.width as u32 / downscale,
                         inner.height as u32 / downscale,
-                        yuv_to_rgba(frame.as_slice(), width as _, height as _, downscale),
+                        yuv_to_rgba(&frame, width as _, height as _, downscale)
+                            .ok_or(Error::Lock)?,
                     ))
                 })
                 .collect()
@@ -648,31 +665,35 @@ impl Video {
     }
 }
 
-pub(crate) fn yuv_to_rgba(yuv: &[u8], width: u32, height: u32, downscale: u32) -> Vec<u8> {
-    let uv_start = width * height;
-    let mut rgba = vec![];
+pub(crate) fn yuv_to_rgba(
+    frame: &gst_video::VideoFrameRef<&gst::BufferRef>,
+    width: u32,
+    height: u32,
+    downscale: u32,
+) -> Option<Vec<u8>> {
+    let (luma, chroma) = (frame.plane_data(0).ok()?, frame.plane_data(1).ok()?);
+    let stride = frame.plane_stride();
+    let (luma_stride, chroma_stride) = (stride[0] as u32, stride[1] as u32);
+    let mut rgba = Vec::with_capacity((width / downscale * (height / downscale) * 4) as usize);
 
     for y in 0..height / downscale {
         for x in 0..width / downscale {
             let x_src = x * downscale;
             let y_src = y * downscale;
 
-            let uv_i = uv_start + width * (y_src / 2) + x_src / 2 * 2;
+            let uv_i = (chroma_stride * (y_src / 2) + x_src / 2 * 2) as usize;
 
-            let y = yuv[(y_src * width + x_src) as usize] as f32;
-            let u = yuv[uv_i as usize] as f32;
-            let v = yuv[(uv_i + 1) as usize] as f32;
+            let y = *luma.get((y_src * luma_stride + x_src) as usize)? as f32;
+            let u = chroma.get(uv_i).copied().unwrap_or(128) as f32;
+            let v = chroma.get(uv_i + 1).copied().unwrap_or(128) as f32;
 
             let r = 1.164 * (y - 16.0) + 1.596 * (v - 128.0);
             let g = 1.164 * (y - 16.0) - 0.813 * (v - 128.0) - 0.391 * (u - 128.0);
             let b = 1.164 * (y - 16.0) + 2.018 * (u - 128.0);
 
-            rgba.push(r as u8);
-            rgba.push(g as u8);
-            rgba.push(b as u8);
-            rgba.push(0xFF);
+            rgba.extend([r as u8, g as u8, b as u8, 0xFF]);
         }
     }
 
-    rgba
+    Some(rgba)
 }

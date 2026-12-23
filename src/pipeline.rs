@@ -2,18 +2,49 @@ use cosmic::iced::wgpu;
 use cosmic::iced::widget::shader::{Pipeline, Primitive, Viewport};
 use cosmic::iced::{self, Rectangle};
 use std::{
-    collections::{btree_map::Entry, BTreeMap},
+    collections::{BTreeMap, btree_map::Entry},
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
 };
 
 use crate::video::Frame;
+use gstreamer as gst;
+use gstreamer_video as gst_video;
+use gstreamer_video::prelude::*;
 
 #[repr(C)]
 struct Uniforms {
-    rect: [f32; 4],
+    /// What to multiply Y, U, V and 1 with to get red, green and blue
+    color: [[f32; 4]; 3],
+}
+
+/// The conversion that a video needs. High definition uses other factors than standard definition.
+fn conversion(info: &gst_video::VideoInfo) -> [[f32; 4]; 3] {
+    use gst_video::{VideoColorMatrix, VideoColorRange};
+    let colorimetry = info.colorimetry();
+    let (kr, kb) = match colorimetry.matrix() {
+        VideoColorMatrix::Bt709 => (0.2126, 0.0722),
+        VideoColorMatrix::Bt2020 => (0.2627, 0.0593),
+        VideoColorMatrix::Bt601 | VideoColorMatrix::Fcc => (0.299, 0.114),
+        _ if info.height() >= 720 => (0.2126, 0.0722),
+        _ => (0.299, 0.114),
+    };
+    let (black, luma, chroma) = match colorimetry.range() {
+        VideoColorRange::Range0_255 => (0.0, 1.0, 1.0),
+        _ => (16.0 / 255.0, 255.0 / 219.0, 255.0 / 224.0),
+    };
+    let kg = 1.0 - kr - kb;
+    let row = |u: f32, v: f32| {
+        let (u, v) = (u * chroma, v * chroma);
+        [luma, u, v, -luma * black - 128.0 / 255.0 * (u + v)]
+    };
+    [
+        row(0.0, 2.0 * (1.0 - kr)),
+        row(-2.0 * kb * (1.0 - kb) / kg, -2.0 * kr * (1.0 - kr) / kg),
+        row(2.0 * (1.0 - kb), 0.0),
+    ]
 }
 
 struct VideoEntry {
@@ -32,7 +63,7 @@ pub struct VideoPipeline {
 }
 
 impl VideoPipeline {
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, queue: &wgpu::Queue) -> Self {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, _queue: &wgpu::Queue) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("iced_video_player shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
@@ -69,7 +100,7 @@ impl VideoPipeline {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -146,9 +177,22 @@ impl VideoPipeline {
         video_id: u64,
         alive: &Arc<AtomicBool>,
         (width, height): (u32, u32),
-        frame: &[u8],
+        frame: &gst_video::VideoFrameRef<&gst::BufferRef>,
     ) {
         if width == 0 || height == 0 {
+            return;
+        }
+        let (Ok(luma), Ok(chroma)) = (frame.plane_data(0), frame.plane_data(1)) else {
+            return;
+        };
+        let stride = frame.plane_stride();
+        let (luma_stride, chroma_stride) = (stride[0] as u32, stride[1] as u32);
+        // The caps can change in the middle of a stream
+        if luma_stride < width
+            || chroma_stride < width
+            || luma.len() < (luma_stride * (height - 1) + width) as usize
+            || chroma.len() < (chroma_stride * (height / 2).saturating_sub(1) + width) as usize
+        {
             return;
         }
 
@@ -253,6 +297,7 @@ impl VideoPipeline {
         let VideoEntry {
             texture_y,
             texture_uv,
+            uniforms,
             ..
         } = self.videos.get(&video_id).unwrap();
 
@@ -263,11 +308,11 @@ impl VideoPipeline {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &frame[..(width * height) as usize],
+            luma,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(width),
-                rows_per_image: Some(height),
+                bytes_per_row: Some(luma_stride),
+                rows_per_image: None,
             },
             wgpu::Extent3d {
                 width,
@@ -283,11 +328,11 @@ impl VideoPipeline {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &frame[(width * height) as usize..],
+            chroma,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(width),
-                rows_per_image: Some(height / 2),
+                bytes_per_row: Some(chroma_stride),
+                rows_per_image: None,
             },
             wgpu::Extent3d {
                 width: width / 2,
@@ -295,6 +340,17 @@ impl VideoPipeline {
                 depth_or_array_layers: 1,
             },
         );
+
+        let color = Uniforms {
+            color: conversion(frame.info()),
+        };
+        // SAFETY: `Uniforms` consists of floats only, without padding.
+        queue.write_buffer(uniforms, 0, unsafe {
+            std::slice::from_raw_parts(
+                &color as *const _ as *const u8,
+                std::mem::size_of::<Uniforms>(),
+            )
+        });
     }
 
     fn cleanup(&mut self) {
@@ -310,27 +366,6 @@ impl VideoPipeline {
                 video.uniforms.destroy();
             }
         }
-    }
-
-    fn prepare(&mut self, queue: &wgpu::Queue, video_id: u64, bounds: &iced::Rectangle) {
-        if let Some(video) = self.videos.get(&video_id) {
-            let uniforms = Uniforms {
-                rect: [
-                    bounds.x,
-                    bounds.y,
-                    bounds.x + bounds.width,
-                    bounds.y + bounds.height,
-                ],
-            };
-            queue.write_buffer(&video.uniforms, 0, unsafe {
-                std::slice::from_raw_parts(
-                    &uniforms as *const _ as *const u8,
-                    std::mem::size_of::<Uniforms>(),
-                )
-            });
-        }
-
-        self.cleanup();
     }
 
     fn draw(
@@ -417,23 +452,23 @@ impl Primitive for VideoPrimitive {
         pipeline: &mut Self::Pipeline,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        bounds: &Rectangle,
-        viewport: &Viewport,
+        _bounds: &Rectangle,
+        _viewport: &Viewport,
     ) {
         if self.upload_frame {
-            if let Some(readable) = self.frame.lock().expect("lock frame mutex").readable() {
+            if let Some(readable) = self.frame.lock().expect("lock frame mutex").planes() {
                 pipeline.upload(
                     device,
                     queue,
                     self.video_id,
                     &self.alive,
                     self.size,
-                    readable.as_slice(),
+                    &readable,
                 );
             }
         }
 
-        pipeline.prepare(queue, self.video_id, &bounds);
+        pipeline.cleanup();
     }
 
     fn render(
@@ -444,5 +479,44 @@ impl Primitive for VideoPrimitive {
         clip_bounds: &Rectangle<u32>,
     ) {
         pipeline.draw(target, encoder, &clip_bounds, self.video_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apply(color: &[[f32; 4]; 3], yuv: [f32; 3]) -> [i32; 3] {
+        color.map(|x| {
+            let sum = x[0] * yuv[0] + x[1] * yuv[1] + x[2] * yuv[2] + 255.0 * x[3];
+            sum.round() as i32
+        })
+    }
+
+    #[test]
+    fn converts_colors() {
+        gst::init().unwrap();
+        let info = |colorimetry: &str| {
+            gst_video::VideoInfo::builder(gst_video::VideoFormat::Nv12, 64, 64)
+                .colorimetry(&colorimetry.parse().unwrap())
+                .build()
+                .unwrap()
+        };
+        for colorimetry in ["bt601", "bt709"] {
+            let color = conversion(&info(colorimetry));
+            assert_eq!(apply(&color, [16.0, 128.0, 128.0]), [0, 0, 0]);
+            assert_eq!(apply(&color, [235.0, 128.0, 128.0]), [255, 255, 255]);
+        }
+        // Red has another place in each of them
+        let red = apply(&conversion(&info("bt709")), [63.0, 102.0, 240.0]);
+        assert!(
+            red[0] >= 253 && red[1].abs() <= 2 && red[2].abs() <= 2,
+            "{red:?}"
+        );
+        let red = apply(&conversion(&info("bt601")), [81.0, 90.0, 240.0]);
+        assert!(
+            red[0] >= 253 && red[1].abs() <= 2 && red[2].abs() <= 2,
+            "{red:?}"
+        );
     }
 }
