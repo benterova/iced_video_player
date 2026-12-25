@@ -1077,7 +1077,10 @@ impl Video {
     /// The widget only reads it when its window is drawn, and the compositor does not let hidden windows draw. Then
     /// nobody would notice the end of the stream. The callbacks of the widget for messages of the bus stay silent.
     pub fn take_bus(&mut self) {
-        self.get_mut().bus_taken.store(true, Ordering::SeqCst);
+        let inner = self.get_mut();
+        // The video may have been opened long before there was a window for it
+        inner.drawn();
+        inner.bus_taken.store(true, Ordering::SeqCst);
     }
 
     /// Get the bus of the pipeline, see [`Video::take_bus`].
