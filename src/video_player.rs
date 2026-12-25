@@ -421,8 +421,10 @@ where
         }
 
         if let iced::Event::Window(iced::window::Event::RedrawRequested(_)) = event {
+            // If the application reads the bus, it also gets a message for each reason to draw while nothing moves
+            let bus_taken = inner.bus_taken.load(Ordering::SeqCst);
             if !inner.is_eos && !inner.paused() {
-                while !inner.bus_taken {
+                while !bus_taken {
                     let Some(msg) = inner.bus.pop_filtered(BUS_MESSAGES) else {
                         break;
                     };
@@ -436,6 +438,7 @@ where
                             self.on_missing_plugin.as_ref().map(|f| f(msg))
                         }
                         Some(BusEvent::Tags(tags)) => self.on_tags.as_ref().map(|f| f(tags)),
+                        Some(BusEvent::Frame) => None,
                         Some(BusEvent::Warning(err)) => self.on_warning.as_ref().map(|f| f(err)),
                         None => None,
                     };
@@ -445,7 +448,8 @@ where
                 }
 
                 if !inner.redrawing.load(Ordering::SeqCst)
-                    && inner.upload_frame.load(Ordering::SeqCst)
+                    && (inner.upload_frame.load(Ordering::SeqCst)
+                        || (!inner.has_video && !bus_taken))
                     && !inner
                         .last_report
                         .is_some_and(|x| x.elapsed() < self.new_frame_interval)
@@ -465,12 +469,14 @@ where
                     }
                 }
 
-                shell.request_redraw_at(iced::window::RedrawRequest::At(next_redraw(
-                    &inner,
-                    self.new_frame_interval,
-                    self.mouse_hidden,
-                )));
-            } else {
+                if inner.has_video || !bus_taken {
+                    shell.request_redraw_at(iced::window::RedrawRequest::At(next_redraw(
+                        &inner,
+                        self.new_frame_interval,
+                        self.mouse_hidden,
+                    )));
+                }
+            } else if !bus_taken || (inner.wants_play && inner.has_video) {
                 // A frame can still arrive after a seek
                 let wait = if inner.overlaid() {
                     1000

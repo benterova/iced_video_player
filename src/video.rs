@@ -8,7 +8,7 @@ use gstreamer_video::prelude::*;
 use std::num::NonZeroU8;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// Position in the media.
@@ -96,6 +96,34 @@ mod tests {
     }
 
     #[test]
+    fn frames_of_a_paused_video_are_reported() {
+        let Some(mut video) = test_video(SHORT) else {
+            return;
+        };
+        video.take_bus();
+        video.set_paused(true);
+        video.seek(Duration::from_millis(40), true).unwrap();
+        let bus = video.bus();
+        let mut events = std::iter::from_fn(|| {
+            bus.timed_pop_filtered(gst::ClockTime::from_seconds(5), BUS_MESSAGES)
+        });
+        assert!(events.any(|x| matches!(video.handle_message(&x), Some(BusEvent::Frame))));
+        assert!(video.read().frame.lock().unwrap().planes().is_some());
+    }
+
+    #[test]
+    fn closing_does_not_wait_for_a_frame() {
+        let Some(mut video) = test_video("videotestsrc ! video/x-raw,framerate=1/1") else {
+            return;
+        };
+        video.set_paused(true);
+        std::thread::sleep(FRAME_WAIT * 3);
+        let start = Instant::now();
+        drop(video);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
     fn caps_of_dmabufs_are_understood() {
         gst::init().unwrap();
         let caps: gst::Caps = "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=NV12,width=1920,height=1080,framerate=24/1"
@@ -162,10 +190,13 @@ pub(crate) struct Internal {
 
     pub(crate) bus: gst::Bus,
     /// The application reads the bus, so the widget must not
-    pub(crate) bus_taken: bool,
+    pub(crate) bus_taken: Arc<AtomicBool>,
+    /// Whether it should play. The pipeline takes a moment to follow.
+    pub(crate) wants_play: bool,
     pub(crate) source: gst::Pipeline,
     pub(crate) alive: Arc<AtomicBool>,
     pub(crate) worker: Option<std::thread::JoinHandle<()>>,
+    pub(crate) ticks: mpsc::Sender<Tick>,
 
     pub(crate) has_video: bool,
     pub(crate) width: i32,
@@ -282,6 +313,7 @@ impl Internal {
     }
 
     pub(crate) fn set_paused(&mut self, paused: bool) {
+        self.wants_play = !paused;
         self.source
             .set_state(if paused {
                 gst::State::Paused
@@ -305,6 +337,10 @@ impl Internal {
     /// Take note of a message from the bus: restart or stop at the end, and keep the duration.
     pub(crate) fn handle_message(&mut self, msg: &gst::MessageRef) -> Option<BusEvent> {
         match msg.view() {
+            gst::MessageView::Application(x) => match x.structure()?.name().as_str() {
+                FRAME => Some(BusEvent::Frame),
+                _ => None,
+            },
             gst::MessageView::DurationChanged(_) => {
                 self.duration = Duration::from_nanos(
                     self.source
@@ -371,6 +407,28 @@ impl Internal {
     }
 }
 
+/// What the thread that takes the frames waits for
+#[derive(Debug)]
+pub(crate) enum Tick {
+    /// The first frame after a start or a jump, which also comes while the video is paused
+    Preroll,
+    Sample,
+    End,
+    Stop,
+}
+
+/// While frames come, buffers that the compositor gave back are looked for at least this often
+const FRAME_WAIT: Duration = Duration::from_millis(100);
+
+/// Name of the message on the bus that stands for [`BusEvent::Frame`]
+const FRAME: &str = "iced-video-frame";
+
+fn post(bus: &gst::Bus, name: &str) {
+    let _ = bus.post(gst::message::Application::new(gst::Structure::new_empty(
+        name,
+    )));
+}
+
 /// What the pipeline reports, see [`Video::handle_message`].
 #[derive(Debug, Clone)]
 pub enum BusEvent {
@@ -378,6 +436,8 @@ pub enum BusEvent {
     /// A looping video starts again by itself, any other one is paused now.
     EndOfStream,
     Error(glib::Error),
+    /// A frame came while the video is paused, for example after a jump. The window has to be drawn again.
+    Frame,
     MissingPlugin(gst::Message),
     Tags(gst::TagList),
     Warning(glib::Error),
@@ -385,6 +445,7 @@ pub enum BusEvent {
 
 /// The messages that [`Video::handle_message`] knows
 pub const BUS_MESSAGES: &[gst::MessageType] = &[
+    gst::MessageType::Application,
     gst::MessageType::DurationChanged,
     gst::MessageType::Error,
     gst::MessageType::Element,
@@ -402,6 +463,7 @@ impl Drop for Video {
         let inner = self.0.get_mut().expect("failed to lock");
 
         inner.alive.store(false, Ordering::SeqCst);
+        let _ = inner.ticks.send(Tick::Stop);
         #[cfg(feature = "wayland")]
         {
             // The decoder needs its frames back before it stops
@@ -476,6 +538,8 @@ impl Video {
 
         let pad = video_sink.pads().first().cloned().unwrap();
 
+        let (ticks, receiver) = mpsc::channel();
+        let (preroll, sample, end) = (ticks.clone(), ticks.clone(), ticks.clone());
         // Without this promise a decoder in hardware has to copy each frame to get rid of its strides.
         video_sink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
@@ -491,6 +555,17 @@ impl Video {
                         .map_or(0, |x| x.size() as u32);
                     query.add_allocation_pool(None::<&gst::BufferPool>, size, 4, 0);
                     true
+                })
+                .new_preroll(move |_| {
+                    let _ = preroll.send(Tick::Preroll);
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .new_sample(move |_| {
+                    let _ = sample.send(Tick::Sample);
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .eos(move |_| {
+                    let _ = end.send(Tick::End);
                 })
                 .build(),
         );
@@ -554,23 +629,50 @@ impl Video {
         #[cfg(feature = "wayland")]
         let overlay_ref = Arc::clone(&overlay);
 
-        let worker = std::thread::spawn(move || {
+        let bus_taken = Arc::new(AtomicBool::new(false));
+        let bus_taken_ref = Arc::clone(&bus_taken);
+        let bus = pipeline.bus().ok_or(Error::Bus)?;
+
+        let work = move || {
+            let playing = || pipeline_ref.state(gst::ClockTime::ZERO).1 == gst::State::Playing;
             let mut clear_subtitles_at = None;
             let mut logged = false;
+            let mut ended = false;
+            // Nothing came for a while, so the compositor has given back all it can
+            let mut settled = false;
+            let mut was_shown = false;
 
             while alive_ref.load(Ordering::Acquire) {
-                match (|| -> Result<(), gst::FlowError> {
-                    let sample =
-                        if pipeline_ref.state(gst::ClockTime::ZERO).1 != gst::State::Playing {
-                            video_sink
-                                .try_pull_preroll(gst::ClockTime::from_mseconds(50))
-                                .ok_or(gst::FlowError::Eos)?
-                        } else {
-                            video_sink
-                                .try_pull_sample(gst::ClockTime::from_mseconds(100))
-                                .ok_or(gst::FlowError::Eos)?
-                        };
+                let tick = if settled && (ended || !playing()) {
+                    receiver.recv().ok()
+                } else {
+                    receiver.recv_timeout(FRAME_WAIT).ok()
+                };
+                let sample = match tick {
+                    Some(Tick::Preroll) => video_sink.try_pull_preroll(gst::ClockTime::ZERO),
+                    Some(Tick::Sample) => video_sink.try_pull_sample(gst::ClockTime::ZERO),
+                    Some(Tick::End) => {
+                        ended = true;
+                        continue;
+                    }
+                    Some(Tick::Stop) => break,
+                    None => {
+                        settled = true;
+                        #[cfg(feature = "wayland")]
+                        if let Some(overlay) = overlay_ref.lock().ok().and_then(|x| x.clone()) {
+                            overlay.dispatch();
+                        }
+                        continue;
+                    }
+                };
+                // The sink drops frames if they are not taken in time
+                let Some(sample) = sample else {
+                    continue;
+                };
+                ended = false;
+                settled = false;
 
+                match (|| -> Result<(), gst::FlowError> {
                     *last_frame_time_ref
                         .lock()
                         .map_err(|_| gst::FlowError::Error)? = Instant::now();
@@ -589,7 +691,7 @@ impl Video {
                         );
                     }
                     let pts = buffer.pts().unwrap_or_default();
-                    {
+                    let shown = {
                         let mut frame_guard =
                             frame_ref.lock().map_err(|_| gst::FlowError::Error)?;
                         #[cfg(feature = "wayland")]
@@ -603,9 +705,19 @@ impl Video {
                         } else {
                             Frame(with_subtitles(sample))
                         };
-                    }
+                        shown
+                    };
 
                     upload_frame_ref.swap(true, Ordering::SeqCst);
+
+                    // A paused window is not drawn again by itself
+                    if bus_taken_ref.load(Ordering::SeqCst)
+                        && (!shown || !was_shown)
+                        && !playing()
+                    {
+                        post(&bus, FRAME);
+                    }
+                    was_shown = shown;
 
                     if let Some(at) = clear_subtitles_at {
                         if pts >= at {
@@ -642,36 +754,25 @@ impl Video {
                     Ok(())
                 })() {
                     Ok(()) => {}
-                    Err(gst::FlowError::Eos) => {
-                        #[cfg(feature = "wayland")]
-                        if let Some(overlay) = overlay_ref.lock().ok().and_then(|x| x.clone()) {
-                            overlay.dispatch();
-                        }
-                        if has_video && video_sink.is_eos() {
-                            // There is nothing to wait for
-                            std::thread::sleep(Duration::from_millis(50));
-                        }
-                        if !has_video {
-                            // Simulate frame upload when there is no video stream
-                            upload_frame_ref.swap(true, Ordering::SeqCst);
-                            std::thread::sleep(Duration::from_secs_f64(1.0 / framerate));
-                        }
-                    }
                     Err(err) => {
                         log::error!("error pulling frame: {err}");
                     }
                 }
             }
-        });
+        };
+        // Without a video there is nothing to take from the sink
+        let worker = has_video.then(|| std::thread::spawn(work));
 
         Ok(Video(RwLock::new(Internal {
             id,
 
             bus: pipeline.bus().unwrap(),
-            bus_taken: false,
+            bus_taken,
+            wants_play: true,
             source: pipeline,
             alive,
-            worker: Some(worker),
+            worker,
+            ticks,
 
             has_video,
             width,
@@ -748,7 +849,7 @@ impl Video {
     /// The widget only reads it when its window is drawn, and the compositor does not let hidden windows draw. Then
     /// nobody would notice the end of the stream. The callbacks of the widget for messages of the bus stay silent.
     pub fn take_bus(&mut self) {
-        self.get_mut().bus_taken = true;
+        self.get_mut().bus_taken.store(true, Ordering::SeqCst);
     }
 
     /// Get the bus of the pipeline, see [`Video::take_bus`].
