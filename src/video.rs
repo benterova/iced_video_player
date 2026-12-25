@@ -112,6 +112,30 @@ mod tests {
     }
 
     #[test]
+    fn a_video_that_nobody_draws_is_hidden() {
+        let source = "videotestsrc ! video/x-raw,width=64,height=64,framerate=20/1";
+        let Some(mut video) = test_video(source) else {
+            return;
+        };
+        video.take_bus();
+        let bus = video.bus();
+        let next = |seconds| {
+            bus.timed_pop_filtered(
+                gst::ClockTime::from_seconds(seconds),
+                &[gst::MessageType::Application],
+            )
+        };
+        video.read().drawn();
+        assert!(next(2).is_none(), "still visible");
+        let msg = next(5).expect("not noticed");
+        assert!(matches!(
+            video.handle_message(&msg),
+            Some(BusEvent::Hidden)
+        ));
+        assert!(next(1).is_none(), "told twice");
+    }
+
+    #[test]
     fn closing_does_not_wait_for_a_frame() {
         let Some(mut video) = test_video("videotestsrc ! video/x-raw,framerate=1/1") else {
             return;
@@ -211,6 +235,8 @@ pub(crate) struct Internal {
     pub(crate) redrawing: Arc<AtomicBool>,
     pub(crate) last_report: Option<Instant>,
     pub(crate) last_frame_time: Arc<Mutex<Instant>>,
+    /// When the window with the video was drawn, or playing began
+    pub(crate) last_redraw: Arc<Mutex<Instant>>,
     pub(crate) looping: bool,
     pub(crate) is_eos: bool,
     pub(crate) sync_av_avg: u64,
@@ -314,6 +340,9 @@ impl Internal {
 
     pub(crate) fn set_paused(&mut self, paused: bool) {
         self.wants_play = !paused;
+        if !paused {
+            self.drawn();
+        }
         self.source
             .set_state(if paused {
                 gst::State::Paused
@@ -328,6 +357,13 @@ impl Internal {
         }
     }
 
+    /// The window is drawn now, so it is visible
+    pub(crate) fn drawn(&self) {
+        if let Ok(mut time) = self.last_redraw.lock() {
+            *time = Instant::now();
+        }
+    }
+
     fn restart_or_log(&mut self) {
         if let Err(err) = self.restart_stream() {
             log::error!("cannot restart stream (can't seek): {err:#?}");
@@ -339,6 +375,7 @@ impl Internal {
         match msg.view() {
             gst::MessageView::Application(x) => match x.structure()?.name().as_str() {
                 FRAME => Some(BusEvent::Frame),
+                HIDDEN => Some(BusEvent::Hidden),
                 _ => None,
             },
             gst::MessageView::DurationChanged(_) => {
@@ -422,6 +459,10 @@ const FRAME_WAIT: Duration = Duration::from_millis(100);
 
 /// Name of the message on the bus that stands for [`BusEvent::Frame`]
 const FRAME: &str = "iced-video-frame";
+/// Name of the message on the bus that stands for [`BusEvent::Hidden`]
+const HIDDEN: &str = "iced-video-hidden";
+/// A window that is visible and shows a video is drawn at least about once a second.
+const HIDDEN_AFTER: Duration = Duration::from_secs(3);
 
 fn post(bus: &gst::Bus, name: &str) {
     let _ = bus.post(gst::message::Application::new(gst::Structure::new_empty(
@@ -438,6 +479,8 @@ pub enum BusEvent {
     Error(glib::Error),
     /// A frame came while the video is paused, for example after a jump. The window has to be drawn again.
     Frame,
+    /// The video plays, but its window was not drawn for some seconds. Comes once for each such time.
+    Hidden,
     MissingPlugin(gst::Message),
     Tags(gst::TagList),
     Warning(glib::Error),
@@ -633,6 +676,9 @@ impl Video {
         let bus_taken_ref = Arc::clone(&bus_taken);
         let bus = pipeline.bus().ok_or(Error::Bus)?;
 
+        let last_redraw = Arc::new(Mutex::new(Instant::now()));
+        let last_redraw_ref = Arc::clone(&last_redraw);
+
         let work = move || {
             let playing = || pipeline_ref.state(gst::ClockTime::ZERO).1 == gst::State::Playing;
             let mut clear_subtitles_at = None;
@@ -641,6 +687,7 @@ impl Video {
             // Nothing came for a while, so the compositor has given back all it can
             let mut settled = false;
             let mut was_shown = false;
+            let mut was_hidden = false;
 
             while alive_ref.load(Ordering::Acquire) {
                 let tick = if settled && (ended || !playing()) {
@@ -719,6 +766,14 @@ impl Video {
                     }
                     was_shown = shown;
 
+                    let hidden = last_redraw_ref
+                        .lock()
+                        .is_ok_and(|x| x.elapsed() > HIDDEN_AFTER);
+                    if hidden && !was_hidden && bus_taken_ref.load(Ordering::SeqCst) && playing() {
+                        post(&bus, HIDDEN);
+                    }
+                    was_hidden = hidden;
+
                     if let Some(at) = clear_subtitles_at {
                         if pts >= at {
                             *subtitle_text_ref
@@ -787,6 +842,7 @@ impl Video {
             redrawing: Arc::new(AtomicBool::new(false)),
             last_report: None,
             last_frame_time,
+            last_redraw,
             looping: false,
             is_eos: false,
             sync_av_avg: 0,

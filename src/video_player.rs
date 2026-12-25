@@ -421,6 +421,7 @@ where
         }
 
         if let iced::Event::Window(iced::window::Event::RedrawRequested(_)) = event {
+            inner.drawn();
             // If the application reads the bus, it also gets a message for each reason to draw while nothing moves
             let bus_taken = inner.bus_taken.load(Ordering::SeqCst);
             if !inner.is_eos && !inner.paused() {
@@ -438,7 +439,7 @@ where
                             self.on_missing_plugin.as_ref().map(|f| f(msg))
                         }
                         Some(BusEvent::Tags(tags)) => self.on_tags.as_ref().map(|f| f(tags)),
-                        Some(BusEvent::Frame) => None,
+                        Some(BusEvent::Frame | BusEvent::Hidden) => None,
                         Some(BusEvent::Warning(err)) => self.on_warning.as_ref().map(|f| f(err)),
                         None => None,
                     };
