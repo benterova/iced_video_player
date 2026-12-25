@@ -335,7 +335,7 @@ where
                 // The first frame waited for this place
                 if let Ok(mut frame) = inner.frame.lock() {
                     inner.placed.store(true, Ordering::SeqCst);
-                    if frame.0.buffer().is_some() && overlay.show(&frame.0) {
+                    if frame.0.buffer().is_some() && overlay.show(&frame.0, inner.turn) {
                         *frame = crate::video::Frame::new();
                     }
                 }
@@ -344,6 +344,11 @@ where
                 draw_bars(renderer, bounds, place);
                 return;
             }
+        }
+
+        if inner.turn != crate::video::Turn::None {
+            // It would lie on its side here
+            return;
         }
 
         // Frames on the overlay do not wait for the window, so when it is drawn says nothing about them

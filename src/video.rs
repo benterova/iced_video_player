@@ -159,6 +159,14 @@ mod tests {
     }
 
     #[test]
+    fn a_quarter_turn_swaps_the_sides() {
+        assert_eq!(Turn::Right.size((1920, 1080)), (1080, 1920));
+        assert_eq!(Turn::Left.size((1920, 1080)), (1080, 1920));
+        assert_eq!(Turn::Half.size((1920, 1080)), (1920, 1080));
+        assert_eq!(Turn::None.size((1920, 1080)), (1920, 1080));
+    }
+
+    #[test]
     fn variable_framerate_is_valid() {
         assert!(is_valid_framerate(0.0));
     }
@@ -226,6 +234,8 @@ pub(crate) struct Internal {
     pub(crate) has_video: bool,
     pub(crate) width: i32,
     pub(crate) height: i32,
+    /// Done by the overlay. The size is that after the turn.
+    pub(crate) turn: Turn,
     pub(crate) framerate: f64,
     pub(crate) duration: Duration,
     pub(crate) speed: f64,
@@ -471,6 +481,10 @@ const HIDDEN_AFTER: Duration = Duration::from_secs(3);
 /// Longest time to wait for the frame of a thumbnail
 const THUMBNAIL_WAIT: Duration = Duration::from_secs(5);
 
+/// Longest time that a turned video waits for the overlay
+#[cfg(feature = "wayland")]
+const OVERLAY_WAIT: Duration = Duration::from_secs(1);
+
 fn post(bus: &gst::Bus, name: &str) {
     let _ = bus.post(gst::message::Application::new(gst::Structure::new_empty(
         name,
@@ -508,9 +522,83 @@ pub const BUS_MESSAGES: &[gst::MessageType] = &[
 #[derive(Debug)]
 pub struct Video(pub(crate) RwLock<Internal>);
 
+/// How the frames have to be turned to stand upright. Phones store them as the sensor sees them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Turn {
+    #[default]
+    None,
+    /// Clockwise by a quarter
+    Right,
+    Half,
+    /// Counterclockwise by a quarter
+    Left,
+}
+
+impl Turn {
+    /// Mirrored pictures are not supported.
+    #[cfg(feature = "wayland")]
+    fn from_tag(orientation: &str) -> Option<Self> {
+        match orientation {
+            "rotate-0" => Some(Self::None),
+            "rotate-90" => Some(Self::Right),
+            "rotate-180" => Some(Self::Half),
+            "rotate-270" => Some(Self::Left),
+            _ => None,
+        }
+    }
+
+    /// The size after the turn
+    pub(crate) fn size<T>(self, (width, height): (T, T)) -> (T, T) {
+        match self {
+            Self::None | Self::Half => (width, height),
+            Self::Right | Self::Left => (height, width),
+        }
+    }
+
+    /// How the compositor has to turn the frames, if it can do that. Only the overlay turns them, so everything that
+    /// would lead to copies rules it out.
+    #[cfg(feature = "wayland")]
+    fn for_overlay(
+        pipeline: &gst::Pipeline,
+        caps: Option<&gst::CapsRef>,
+        overlay: &OverlaySlot,
+    ) -> Self {
+        let turn = pipeline
+            .emit_by_name::<Option<gst::TagList>>("get-video-tags", &[&0i32])
+            .and_then(|x| Self::from_tag(x.get::<gst::tags::ImageOrientation>()?.get()))
+            .unwrap_or_default();
+        let Some(caps) = caps.filter(|_| turn != Self::None) else {
+            return Self::None;
+        };
+        let shared = caps
+            .features(0)
+            .is_some_and(|x| x.contains("memory:DMABuf"));
+        let colors = frame_info(caps).is_some_and(|x| crate::overlay::wrong_colors(&x).is_none());
+        // Subtitles are laid out for the frames as they are stored
+        let subtitles = pipeline.property::<i32>("n-text") > 0;
+        if !shared || !colors || subtitles {
+            return Self::None;
+        }
+        // The first file of a program is open sooner than the window
+        let start = Instant::now();
+        loop {
+            match overlay.lock().ok().and_then(|x| x.clone()) {
+                Some(overlay) if overlay.usable() => return turn,
+                Some(_) => return Self::None,
+                None if start.elapsed() > OVERLAY_WAIT => return Self::None,
+                None => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
+}
+
 /// How a [`Video`] is made
 #[derive(Debug, Clone, Default)]
 pub struct VideoOptions {
+    /// Let the compositor turn a video with a tag for its orientation, if the overlay can show it. Needs a `playbin`.
+    /// If [`Video::turned`] is `false` afterwards, the pipeline has to turn the frames.
+    #[cfg(feature = "wayland")]
+    pub turn: bool,
     /// Where the frames find the overlay. If one is there when the window is drawn, it gets the first frame, too.
     ///
     /// All videos of a window can share the slot, but only one of them may play at a time.
@@ -667,6 +755,16 @@ impl Video {
             (0, 0, 4.0, false)
         };
 
+        #[cfg(feature = "wayland")]
+        let turn = if options.turn && has_video {
+            Turn::for_overlay(&pipeline, pad.current_caps().as_deref(), &options.overlay)
+        } else {
+            Turn::None
+        };
+        #[cfg(not(feature = "wayland"))]
+        let turn = Turn::None;
+        let (width, height) = turn.size((width, height));
+
         // GStreamer uses 0/1 to represent variable or unknown framerates.
         if !is_valid_framerate(framerate) {
             return Err(Error::Framerate(framerate));
@@ -783,7 +881,7 @@ impl Video {
                         #[cfg(not(feature = "wayland"))]
                         let waits = false;
                         #[cfg(feature = "wayland")]
-                        let shown = !waits && overlay.is_some_and(|x| x.show(&sample));
+                        let shown = !waits && overlay.is_some_and(|x| x.show(&sample, turn));
                         #[cfg(not(feature = "wayland"))]
                         let shown = false;
                         *frame_guard = if shown {
@@ -873,6 +971,7 @@ impl Video {
             has_video,
             width,
             height,
+            turn,
             framerate,
             duration,
             speed: 1.0,
@@ -925,6 +1024,25 @@ impl Video {
     /// done in another thread then.
     pub fn stop_frames(&mut self) {
         self.get_mut().stop_frames();
+    }
+
+    /// Whether the compositor turns the frames. Then they cannot be drawn in the window.
+    pub fn turned(&self) -> bool {
+        self.read().turn != Turn::None
+    }
+
+    /// Whether the overlay should turn the frames, but cannot show them. The video has to be opened again without
+    /// [`VideoOptions::turn`] then.
+    pub fn turn_failed(&self) -> bool {
+        #[cfg(feature = "wayland")]
+        {
+            let inner = self.read();
+            return inner.turn != Turn::None
+                && inner.placed.load(Ordering::SeqCst)
+                && inner.overlay().is_some_and(|x| x.failed());
+        }
+        #[cfg(not(feature = "wayland"))]
+        false
     }
 
     /// Whether the frames are shown below the window. The window has to be transparent there.

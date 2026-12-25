@@ -8,6 +8,7 @@
 //! position depends on the window, which has to be drawn after [`Overlay::set_bounds`].
 
 use crate::gst;
+use crate::video::Turn;
 use cosmic::iced::Rectangle;
 use gstreamer_allocators as gst_allocators;
 use gstreamer_video as gst_video;
@@ -28,6 +29,7 @@ use wayland_client::{
     protocol::{
         wl_buffer::{self, WlBuffer},
         wl_compositor::WlCompositor,
+        wl_output::Transform,
         wl_region::WlRegion,
         wl_registry::{self, WlRegistry},
         wl_shm::{self, WlShm},
@@ -50,6 +52,9 @@ const LINEAR: u64 = 0;
 const INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 /// More buffers than a decoder has
 const MAX_SLOTS: usize = 40;
+
+/// The reason before the first frame
+const NO_FRAME: &str = "no frame yet";
 
 /// The place for a video below a window
 pub struct Overlay {
@@ -86,6 +91,7 @@ struct State {
     current: Option<Key>,
     bounds: Bounds,
     size: (u32, u32),
+    turn: Turn,
     /// Whether the video covers the window
     above: bool,
     counts: Counts,
@@ -172,7 +178,7 @@ impl Bounds {
 /// Why the compositor would show wrong colors. It is only told the size and the format, and takes BT.709 for high
 /// definition and BT.601 for the rest, both in the limited range. To mix up these two changes the colors a little, which
 /// is no reason to copy each frame: decoders also claim BT.601 for videos that do not name their colors.
-fn wrong_colors(info: &gst_video::VideoInfo) -> Option<String> {
+pub(crate) fn wrong_colors(info: &gst_video::VideoInfo) -> Option<String> {
     use gst_video::{VideoColorMatrix::*, VideoColorRange};
     let color = info.colorimetry();
     let known = matches!(color.matrix(), Bt709 | Bt601 | Unknown);
@@ -210,7 +216,7 @@ impl Overlay {
                     usable: AtomicBool::new(usable),
                     shown: AtomicBool::new(false),
                     reason: Mutex::new(Some(if usable {
-                        "no frame yet".into()
+                        NO_FRAME.into()
                     } else {
                         "the compositor does not take NV12 dmabufs".into()
                     })),
@@ -232,13 +238,23 @@ impl Overlay {
         self.shown.load(Ordering::SeqCst)
     }
 
+    /// Whether it can show frames at all
+    pub fn usable(&self) -> bool {
+        self.usable.load(Ordering::SeqCst)
+    }
+
+    /// Whether the last frame could not be shown
+    pub(crate) fn failed(&self) -> bool {
+        !self.shown() && self.reason().is_some_and(|x| x != NO_FRAME)
+    }
+
     /// Why frames are drawn in the window
     pub fn reason(&self) -> Option<String> {
         self.reason.lock().ok()?.clone()
     }
 
     /// Show a frame. If this is `false`, it has to be drawn in the window.
-    pub(crate) fn show(&self, sample: &gst::Sample) -> bool {
+    pub(crate) fn show(&self, sample: &gst::Sample, turn: Turn) -> bool {
         #[cfg(not(feature = "shm-test"))]
         let show = State::show;
         #[cfg(feature = "shm-test")]
@@ -246,7 +262,11 @@ impl Overlay {
         if !self.usable.load(Ordering::SeqCst) {
             return false;
         }
-        let result = show(&mut self.lock(), sample);
+        let result = {
+            let mut state = self.lock();
+            state.set_turn(turn);
+            show(&mut state, sample)
+        };
         let reason = match result {
             Ok(reason) => reason,
             Err(err) => {
@@ -371,6 +391,7 @@ impl State {
             current: None,
             bounds: Bounds::default(),
             size: (0, 0),
+            turn: Turn::default(),
             above: false,
             counts: Counts::default(),
             subtitle: None,
@@ -436,7 +457,21 @@ impl State {
         Ok(None)
     }
 
+    /// The compositor turns the frames. Takes effect with the next one.
+    fn set_turn(&mut self, turn: Turn) {
+        if self.turn != turn {
+            self.turn = turn;
+            self.video.surface.set_buffer_transform(match turn {
+                Turn::None => Transform::Normal,
+                Turn::Right => Transform::_90,
+                Turn::Half => Transform::_180,
+                Turn::Left => Transform::_270,
+            });
+        }
+    }
+
     fn set_size(&mut self, size: (u32, u32)) {
+        let size = self.turn.size(size);
         self.size = size;
         if self.bounds == Bounds::default() {
             // Until the window is drawn for the first time. An empty size would end the connection.
