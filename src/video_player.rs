@@ -326,15 +326,6 @@ where
         let upload_frame = inner.upload_frame.swap(false, Ordering::SeqCst);
         inner.redrawing.store(false, Ordering::SeqCst);
 
-        if upload_frame {
-            let last_frame_time = inner
-                .last_frame_time
-                .lock()
-                .map(|time| *time)
-                .unwrap_or_else(|_| Instant::now());
-            inner.set_av_offset(Instant::now() - last_frame_time);
-        }
-
         #[cfg(feature = "wayland")]
         if let Some(overlay) = inner.overlay() {
             let place = crate::overlay::Bounds::new(drawing_bounds);
@@ -343,6 +334,16 @@ where
                 draw_bars(renderer, bounds, place);
                 return;
             }
+        }
+
+        // Frames on the overlay do not wait for the window, so when it is drawn says nothing about them
+        if upload_frame {
+            let last_frame_time = inner
+                .last_frame_time
+                .lock()
+                .map(|time| *time)
+                .unwrap_or_else(|_| Instant::now());
+            inner.set_av_offset(Instant::now() - last_frame_time);
         }
 
         #[cfg(feature = "wgpu")]
