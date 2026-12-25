@@ -464,6 +464,9 @@ const HIDDEN: &str = "iced-video-hidden";
 /// A window that is visible and shows a video is drawn at least about once a second.
 const HIDDEN_AFTER: Duration = Duration::from_secs(3);
 
+/// Longest time to wait for the frame of a thumbnail
+const THUMBNAIL_WAIT: Duration = Duration::from_secs(5);
+
 fn post(bus: &gst::Bus, name: &str) {
     let _ = bus.post(gst::message::Application::new(gst::Structure::new_empty(
         name,
@@ -1049,6 +1052,8 @@ impl Video {
 
     /// Generates a list of thumbnails based on a set of positions in the media, downscaled by a given factor.
     ///
+    /// Positions in time take the nearest key frame. Fails if no frame comes for some seconds.
+    ///
     /// Slow; only needs to be called once for each instance.
     /// It's best to call this at the very start of playback, otherwise the position may shift.
     pub fn thumbnails<I>(
@@ -1075,15 +1080,22 @@ impl Video {
             positions
                 .into_iter()
                 .map(|pos| {
-                    inner.seek(pos, true)?;
+                    match pos {
+                        Position::Time(time) => inner.seek_near(time)?,
+                        Position::Frame(_) => inner.seek(pos, true)?,
+                    }
 
                     inner.upload_frame.store(false, Ordering::SeqCst);
 
-                    while !inner.upload_frame.load(Ordering::SeqCst) {
-                        std::hint::spin_loop();
+                    let start = Instant::now();
+                    while !inner.upload_frame.load(Ordering::SeqCst)
+                        && start.elapsed() < THUMBNAIL_WAIT
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
                     }
                     let frame_guard = inner.frame.lock().map_err(|_| Error::Lock)?;
-                    let frame = frame_guard.planes().ok_or(Error::Lock)?;
+                    // Without a new frame an older one is still better than nothing
+                    let frame = frame_guard.planes().ok_or(Error::Sync)?;
 
                     Ok(img::Handle::from_rgba(
                         inner.width as u32 / downscale,
@@ -1097,7 +1109,10 @@ impl Video {
 
         self.set_paused(paused);
         self.set_muted(muted);
-        self.seek(pos, true)?;
+        // The pictures are there, so this is no reason to fail
+        if let Err(err) = self.seek(pos, true) {
+            log::warn!("cannot go back to the position before the thumbnails: {err}");
+        }
 
         out
     }
