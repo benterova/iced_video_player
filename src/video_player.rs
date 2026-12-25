@@ -331,6 +331,15 @@ where
         if let Some(overlay) = inner.overlay() {
             let place = crate::overlay::Bounds::new(drawing_bounds);
             overlay.set_bounds(place, self.alone);
+            if !inner.placed.load(Ordering::SeqCst) {
+                // The first frame waited for this place
+                if let Ok(mut frame) = inner.frame.lock() {
+                    inner.placed.store(true, Ordering::SeqCst);
+                    if frame.0.buffer().is_some() && overlay.show(&frame.0) {
+                        *frame = crate::video::Frame::new();
+                    }
+                }
+            }
             if overlay.shown() {
                 draw_bars(renderer, bounds, place);
                 return;

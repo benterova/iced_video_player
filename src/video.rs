@@ -184,7 +184,7 @@ pub(crate) fn frame_info(caps: &gst::CapsRef) -> Option<gst_video::VideoInfo> {
 }
 
 #[derive(Debug)]
-pub(crate) struct Frame(gst::Sample);
+pub(crate) struct Frame(pub(crate) gst::Sample);
 
 impl Frame {
     pub fn new() -> Self {
@@ -205,8 +205,9 @@ impl Frame {
     }
 }
 
+/// Place for an overlay that may only be known later, when there is a window
 #[cfg(feature = "wayland")]
-pub(crate) type OverlaySlot = Arc<Mutex<Option<Arc<crate::overlay::Overlay>>>>;
+pub type OverlaySlot = Arc<Mutex<Option<Arc<crate::overlay::Overlay>>>>;
 
 #[derive(Debug)]
 pub(crate) struct Internal {
@@ -247,6 +248,9 @@ pub(crate) struct Internal {
 
     #[cfg(feature = "wayland")]
     pub(crate) overlay: OverlaySlot,
+    /// Whether the widget has given the overlay its place. Until then no frame goes there.
+    #[cfg(feature = "wayland")]
+    pub(crate) placed: Arc<AtomicBool>,
     /// Whether the window was told that the overlay is in use
     pub(crate) overlay_reported: bool,
 
@@ -504,32 +508,45 @@ pub const BUS_MESSAGES: &[gst::MessageType] = &[
 #[derive(Debug)]
 pub struct Video(pub(crate) RwLock<Internal>);
 
+/// How a [`Video`] is made
+#[derive(Debug, Clone, Default)]
+pub struct VideoOptions {
+    /// Where the frames find the overlay. If one is there when the window is drawn, it gets the first frame, too.
+    ///
+    /// All videos of a window can share the slot, but only one of them may play at a time.
+    #[cfg(feature = "wayland")]
+    pub overlay: OverlaySlot,
+}
+
+impl Internal {
+    /// Take the video off the screen, and stop the thread that shows it
+    fn stop_frames(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
+        let _ = self.ticks.send(Tick::Stop);
+        // The decoder needs its frames back before it stops
+        if let Some(worker) = self.worker.take() {
+            worker.join().expect("failed to stop video thread");
+        }
+        #[cfg(feature = "wayland")]
+        {
+            if let Ok(mut frame) = self.frame.lock() {
+                *frame = Frame::new();
+            }
+            if let Some(overlay) = self.overlay() {
+                overlay.hide();
+            }
+            self.overlay = OverlaySlot::default();
+        }
+    }
+}
+
 impl Drop for Video {
     fn drop(&mut self) {
         let inner = self.0.get_mut().expect("failed to lock");
-
-        inner.alive.store(false, Ordering::SeqCst);
-        let _ = inner.ticks.send(Tick::Stop);
-        #[cfg(feature = "wayland")]
-        {
-            // The decoder needs its frames back before it stops
-            if let Some(worker) = inner.worker.take() {
-                worker.join().expect("failed to stop video thread");
-            }
-            if let Ok(mut frame) = inner.frame.lock() {
-                *frame = Frame::new();
-            }
-            if let Some(overlay) = inner.overlay() {
-                overlay.hide();
-            }
-        }
+        inner.stop_frames();
 
         if let Err(err) = inner.source.set_state(gst::State::Null) {
             log::error!("failed to stop the video: {err}");
-        }
-
-        if let Some(worker) = inner.worker.take() {
-            worker.join().expect("failed to stop video thread");
         }
     }
 }
@@ -577,6 +594,17 @@ impl Video {
         pipeline: gst::Pipeline,
         video_sink: gst_app::AppSink,
         text_sink: Option<gst_app::AppSink>,
+    ) -> Result<Self, Error> {
+        Self::with_options(pipeline, video_sink, text_sink, VideoOptions::default())
+    }
+
+    /// Like [`Video::from_gst_pipeline`], with a choice how frames are shown.
+    #[cfg_attr(not(feature = "wayland"), allow(unused_variables))]
+    pub fn with_options(
+        pipeline: gst::Pipeline,
+        video_sink: gst_app::AppSink,
+        text_sink: Option<gst_app::AppSink>,
+        options: VideoOptions,
     ) -> Result<Self, Error> {
         gst::init()?;
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -671,9 +699,13 @@ impl Video {
 
         let pipeline_ref = pipeline.clone();
         #[cfg(feature = "wayland")]
-        let overlay = OverlaySlot::default();
+        let overlay = options.overlay;
         #[cfg(feature = "wayland")]
         let overlay_ref = Arc::clone(&overlay);
+        #[cfg(feature = "wayland")]
+        let placed = Arc::new(AtomicBool::new(false));
+        #[cfg(feature = "wayland")]
+        let placed_ref = Arc::clone(&placed);
 
         let bus_taken = Arc::new(AtomicBool::new(false));
         let bus_taken_ref = Arc::clone(&bus_taken);
@@ -747,11 +779,17 @@ impl Video {
                         #[cfg(feature = "wayland")]
                         let overlay = overlay_ref.lock().ok().and_then(|x| x.clone());
                         #[cfg(feature = "wayland")]
-                        let shown = overlay.is_some_and(|x| x.show(&sample));
+                        let waits = overlay.is_some() && !placed_ref.load(Ordering::SeqCst);
+                        #[cfg(not(feature = "wayland"))]
+                        let waits = false;
+                        #[cfg(feature = "wayland")]
+                        let shown = !waits && overlay.is_some_and(|x| x.show(&sample));
                         #[cfg(not(feature = "wayland"))]
                         let shown = false;
                         *frame_guard = if shown {
                             Frame::new()
+                        } else if waits {
+                            Frame(sample)
                         } else {
                             Frame(with_subtitles(sample))
                         };
@@ -856,6 +894,8 @@ impl Video {
 
             #[cfg(feature = "wayland")]
             overlay,
+            #[cfg(feature = "wayland")]
+            placed,
             overlay_reported: false,
 
             #[cfg(not(feature = "wgpu"))]
@@ -879,6 +919,12 @@ impl Video {
     #[cfg(feature = "wayland")]
     pub fn set_overlay(&mut self, overlay: Option<Arc<crate::overlay::Overlay>>) {
         *self.get_mut().overlay.lock().expect("lock") = overlay;
+    }
+
+    /// Take the video off the screen for good. This is quick, while dropping the video waits for the decoder, which can be
+    /// done in another thread then.
+    pub fn stop_frames(&mut self) {
+        self.get_mut().stop_frames();
     }
 
     /// Whether the frames are shown below the window. The window has to be transparent there.
