@@ -128,10 +128,7 @@ mod tests {
         video.read().drawn();
         assert!(next(2).is_none(), "still visible");
         let msg = next(5).expect("not noticed");
-        assert!(matches!(
-            video.handle_message(&msg),
-            Some(BusEvent::Hidden)
-        ));
+        assert!(matches!(video.handle_message(&msg), Some(BusEvent::Hidden)));
         assert!(next(1).is_none(), "told twice");
     }
 
@@ -405,10 +402,8 @@ impl Internal {
                 log::error!("bus returned an error: {err}");
                 Some(BusEvent::Error(err.error()))
             }
-            gst::MessageView::Element(element) => {
-                gst_pbutils::MissingPluginMessage::is(element)
-                    .then(|| BusEvent::MissingPlugin(msg.to_owned()))
-            }
+            gst::MessageView::Element(element) => gst_pbutils::MissingPluginMessage::is(element)
+                .then(|| BusEvent::MissingPlugin(msg.to_owned())),
             gst::MessageView::Eos(_) => {
                 if self.looping {
                     self.restart_or_log();
@@ -897,9 +892,7 @@ impl Video {
                     upload_frame_ref.swap(true, Ordering::SeqCst);
 
                     // A paused window is not drawn again by itself
-                    if bus_taken_ref.load(Ordering::SeqCst)
-                        && (!shown || !was_shown)
-                        && !playing()
+                    if bus_taken_ref.load(Ordering::SeqCst) && (!shown || !was_shown) && !playing()
                     {
                         post(&bus, FRAME);
                     }
