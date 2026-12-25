@@ -49,8 +49,7 @@ pub use gstreamer_app as gst_app;
 pub use gstreamer_pbutils as gst_pbutils;
 use thiserror::Error;
 
-pub use video::Position;
-pub use video::Video;
+pub use video::{BusEvent, Position, Video, BUS_MESSAGES};
 pub use video_player::VideoPlayer;
 
 #[derive(Debug, Error)]

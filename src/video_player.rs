@@ -1,11 +1,12 @@
-use crate::{gst, gst_pbutils, video::Video};
+use crate::{
+    gst,
+    video::{BusEvent, Video, BUS_MESSAGES},
+};
 use cosmic::iced::{
     self, Element,
     advanced::{self, Widget, layout, widget},
     mouse,
 };
-use gstreamer_app::prelude::*;
-use log::error;
 use std::{marker::PhantomData, sync::atomic::Ordering, time::Duration};
 use std::{sync::Arc, time::Instant};
 
@@ -420,82 +421,27 @@ where
         }
 
         if let iced::Event::Window(iced::window::Event::RedrawRequested(_)) = event {
-            if inner.restart_stream || (!inner.is_eos && !inner.paused()) {
-                let mut restart_stream = false;
-                if inner.restart_stream {
-                    restart_stream = true;
-                    // Set flag to false to avoid potentially multiple seeks
-                    inner.restart_stream = false;
-                }
-                let mut eos_pause = false;
-
-                while let Some(msg) = inner.bus.pop_filtered(&[
-                    gst::MessageType::DurationChanged,
-                    gst::MessageType::Error,
-                    gst::MessageType::Element,
-                    gst::MessageType::Eos,
-                    gst::MessageType::Tag,
-                    gst::MessageType::Warning,
-                ]) {
-                    match msg.view() {
-                        gst::MessageView::DurationChanged(_) => {
-                            inner.duration = Duration::from_nanos(
-                                inner
-                                    .source
-                                    .query_duration::<gst::ClockTime>()
-                                    .map(|duration| duration.nseconds())
-                                    .unwrap_or(0),
-                            );
-                            if let Some(ref on_duration_changed) = self.on_duration_changed {
-                                shell.publish(on_duration_changed(inner.duration));
-                            }
+            if !inner.is_eos && !inner.paused() {
+                while !inner.bus_taken {
+                    let Some(msg) = inner.bus.pop_filtered(BUS_MESSAGES) else {
+                        break;
+                    };
+                    let message = match inner.handle_message(&msg) {
+                        Some(BusEvent::DurationChanged(duration)) => {
+                            self.on_duration_changed.as_ref().map(|f| f(duration))
                         }
-                        gst::MessageView::Error(err) => {
-                            error!("bus returned an error: {err}");
-                            if let Some(ref on_error) = self.on_error {
-                                shell.publish(on_error(err.error()))
-                            };
+                        Some(BusEvent::EndOfStream) => self.on_end_of_stream.clone(),
+                        Some(BusEvent::Error(err)) => self.on_error.as_ref().map(|f| f(err)),
+                        Some(BusEvent::MissingPlugin(msg)) => {
+                            self.on_missing_plugin.as_ref().map(|f| f(msg))
                         }
-                        gst::MessageView::Element(element) => {
-                            if gst_pbutils::MissingPluginMessage::is(&element) {
-                                if let Some(ref on_missing_plugin) = self.on_missing_plugin {
-                                    shell.publish(on_missing_plugin(element.copy()));
-                                }
-                            }
-                        }
-                        gst::MessageView::Eos(_eos) => {
-                            if let Some(on_end_of_stream) = self.on_end_of_stream.clone() {
-                                shell.publish(on_end_of_stream);
-                            }
-                            if inner.looping {
-                                restart_stream = true;
-                            } else {
-                                eos_pause = true;
-                            }
-                        }
-                        gst::MessageView::Tag(tag_msg) => {
-                            if let Some(ref on_tags) = self.on_tags {
-                                shell.publish(on_tags(tag_msg.tags()));
-                            }
-                        }
-                        gst::MessageView::Warning(warn) => {
-                            log::warn!("bus returned a warning: {warn}");
-                            if let Some(ref on_warning) = self.on_warning {
-                                shell.publish(on_warning(warn.error()));
-                            }
-                        }
-                        _ => {}
+                        Some(BusEvent::Tags(tags)) => self.on_tags.as_ref().map(|f| f(tags)),
+                        Some(BusEvent::Warning(err)) => self.on_warning.as_ref().map(|f| f(err)),
+                        None => None,
+                    };
+                    if let Some(message) = message {
+                        shell.publish(message);
                     }
-                }
-
-                // Don't run eos_pause if restart_stream is true; fixes "pausing" after restarting a stream
-                if restart_stream {
-                    if let Err(err) = inner.restart_stream() {
-                        error!("cannot restart stream (can't seek): {err:#?}");
-                    }
-                } else if eos_pause {
-                    inner.is_eos = true;
-                    inner.set_paused(true);
                 }
 
                 if !inner.redrawing.load(Ordering::SeqCst)

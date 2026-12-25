@@ -1,4 +1,4 @@
-use crate::Error;
+use crate::{gst_pbutils, Error};
 use cosmic::iced::widget::image as img;
 use gstreamer as gst;
 use gstreamer_app as gst_app;
@@ -49,7 +49,51 @@ fn is_valid_framerate(framerate: f64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{frame_info, gst, gst_video, is_valid_framerate};
+    use super::*;
+
+    /// A short video without a file. `None` if the plugins for it are not installed.
+    fn test_video(source: &str) -> Option<Video> {
+        gst::init().unwrap();
+        gst::ElementFactory::find("videotestsrc")?;
+        let pipeline = gst::parse::launch(&format!(
+            "{source} ! appsink name=sink drop=true max-buffers=2 caps=video/x-raw,format=NV12"
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let sink = pipeline.by_name("sink").unwrap().downcast().unwrap();
+        Some(Video::from_gst_pipeline(pipeline, sink, None).unwrap())
+    }
+
+    const SHORT: &str =
+        "videotestsrc num-buffers=5 ! video/x-raw,width=64,height=64,framerate=50/1";
+
+    #[test]
+    fn the_end_is_noticed_without_a_window() {
+        let Some(mut video) = test_video(SHORT) else {
+            return;
+        };
+        video.take_bus();
+        let end = |video: &Video| {
+            video
+                .bus()
+                .timed_pop_filtered(gst::ClockTime::from_seconds(5), &[gst::MessageType::Eos])
+                .expect("no end of the stream")
+        };
+        let msg = end(&video);
+        assert!(matches!(
+            video.handle_message(&msg),
+            Some(BusEvent::EndOfStream)
+        ));
+        assert!(video.eos());
+        // Playing on starts from the beginning, also without a window
+        video.set_paused(false);
+        assert!(!video.eos());
+        video.set_looping(true);
+        let msg = end(&video);
+        assert!(video.handle_message(&msg).is_some());
+        assert!(!video.eos());
+    }
 
     #[test]
     fn caps_of_dmabufs_are_understood() {
@@ -117,6 +161,8 @@ pub(crate) struct Internal {
     pub(crate) id: u64,
 
     pub(crate) bus: gst::Bus,
+    /// The application reads the bus, so the widget must not
+    pub(crate) bus_taken: bool,
     pub(crate) source: gst::Pipeline,
     pub(crate) alive: Arc<AtomicBool>,
     pub(crate) worker: Option<std::thread::JoinHandle<()>>,
@@ -136,7 +182,6 @@ pub(crate) struct Internal {
     pub(crate) last_frame_time: Arc<Mutex<Instant>>,
     pub(crate) looping: bool,
     pub(crate) is_eos: bool,
-    pub(crate) restart_stream: bool,
     pub(crate) sync_av_avg: u64,
     pub(crate) sync_av_counter: u64,
 
@@ -245,9 +290,53 @@ impl Internal {
             })
             .unwrap(/* state was changed in ctor; state errors caught there */);
 
-        // Set restart_stream flag to make the stream restart on the next Message::NextFrame
+        // Playing on after the end means from the beginning
         if self.is_eos && !paused {
-            self.restart_stream = true;
+            self.restart_or_log();
+        }
+    }
+
+    fn restart_or_log(&mut self) {
+        if let Err(err) = self.restart_stream() {
+            log::error!("cannot restart stream (can't seek): {err:#?}");
+        }
+    }
+
+    /// Take note of a message from the bus: restart or stop at the end, and keep the duration.
+    pub(crate) fn handle_message(&mut self, msg: &gst::MessageRef) -> Option<BusEvent> {
+        match msg.view() {
+            gst::MessageView::DurationChanged(_) => {
+                self.duration = Duration::from_nanos(
+                    self.source
+                        .query_duration::<gst::ClockTime>()
+                        .map(|duration| duration.nseconds())
+                        .unwrap_or(0),
+                );
+                Some(BusEvent::DurationChanged(self.duration))
+            }
+            gst::MessageView::Error(err) => {
+                log::error!("bus returned an error: {err}");
+                Some(BusEvent::Error(err.error()))
+            }
+            gst::MessageView::Element(element) => {
+                gst_pbutils::MissingPluginMessage::is(element)
+                    .then(|| BusEvent::MissingPlugin(msg.to_owned()))
+            }
+            gst::MessageView::Eos(_) => {
+                if self.looping {
+                    self.restart_or_log();
+                } else {
+                    self.is_eos = true;
+                    self.set_paused(true);
+                }
+                Some(BusEvent::EndOfStream)
+            }
+            gst::MessageView::Tag(tag) => Some(BusEvent::Tags(tag.tags())),
+            gst::MessageView::Warning(warn) => {
+                log::warn!("bus returned a warning: {warn}");
+                Some(BusEvent::Warning(warn.error()))
+            }
+            _ => None,
         }
     }
 
@@ -281,6 +370,28 @@ impl Internal {
         }
     }
 }
+
+/// What the pipeline reports, see [`Video::handle_message`].
+#[derive(Debug, Clone)]
+pub enum BusEvent {
+    DurationChanged(Duration),
+    /// A looping video starts again by itself, any other one is paused now.
+    EndOfStream,
+    Error(glib::Error),
+    MissingPlugin(gst::Message),
+    Tags(gst::TagList),
+    Warning(glib::Error),
+}
+
+/// The messages that [`Video::handle_message`] knows
+pub const BUS_MESSAGES: &[gst::MessageType] = &[
+    gst::MessageType::DurationChanged,
+    gst::MessageType::Error,
+    gst::MessageType::Element,
+    gst::MessageType::Eos,
+    gst::MessageType::Tag,
+    gst::MessageType::Warning,
+];
 
 /// A multimedia video loaded from a URI (e.g., a local file path or HTTP stream).
 #[derive(Debug)]
@@ -557,6 +668,7 @@ impl Video {
             id,
 
             bus: pipeline.bus().unwrap(),
+            bus_taken: false,
             source: pipeline,
             alive,
             worker: Some(worker),
@@ -576,7 +688,6 @@ impl Video {
             last_frame_time,
             looping: false,
             is_eos: false,
-            restart_stream: false,
             sync_av_avg: 0,
             sync_av_counter: 0,
 
@@ -625,6 +736,29 @@ impl Video {
         };
         #[cfg(not(feature = "wayland"))]
         Some("built without Wayland".into())
+    }
+
+    /// A number that no other video of this process has
+    pub fn id(&self) -> u64 {
+        self.read().id
+    }
+
+    /// Read the bus in the application instead of the widget, and pass each message to [`Video::handle_message`].
+    ///
+    /// The widget only reads it when its window is drawn, and the compositor does not let hidden windows draw. Then
+    /// nobody would notice the end of the stream. The callbacks of the widget for messages of the bus stay silent.
+    pub fn take_bus(&mut self) {
+        self.get_mut().bus_taken = true;
+    }
+
+    /// Get the bus of the pipeline, see [`Video::take_bus`].
+    pub fn bus(&self) -> gst::Bus {
+        self.read().bus.clone()
+    }
+
+    /// React to a message of the bus. Only needed after [`Video::take_bus`].
+    pub fn handle_message(&mut self, msg: &gst::Message) -> Option<BusEvent> {
+        self.get_mut().handle_message(msg)
     }
 
     pub fn has_video(&self) -> bool {
