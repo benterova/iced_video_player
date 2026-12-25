@@ -133,6 +133,18 @@ mod tests {
     }
 
     #[test]
+    fn a_jump_is_no_pause() {
+        let Some(mut video) = test_video(SHORT) else {
+            return;
+        };
+        video.seek(Duration::ZERO, true).unwrap();
+        // The pipeline is paused until the first frame after the jump
+        assert!(!video.paused());
+        video.set_paused(true);
+        assert!(video.paused());
+    }
+
+    #[test]
     fn closing_does_not_wait_for_a_frame() {
         let Some(mut video) = test_video("videotestsrc ! video/x-raw,framerate=1/1") else {
             return;
@@ -1138,9 +1150,10 @@ impl Video {
         self.get_mut().set_paused(paused)
     }
 
-    /// Get if the media is paused or not.
+    /// Get if the media is paused or not. This is what was asked for last. The pipeline needs a moment to follow, and is
+    /// also paused for a short time after each jump.
     pub fn paused(&self) -> bool {
-        self.read().paused()
+        !self.read().wants_play
     }
 
     /// Jumps to a specific position in the media.
