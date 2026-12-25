@@ -189,6 +189,19 @@ impl Internal {
         Ok(())
     }
 
+    /// Seek to the key frame that is nearest to a position. Nothing before it has to be decoded.
+    pub(crate) fn seek_near(&self, position: Duration) -> Result<(), Error> {
+        self.source.seek(
+            self.speed,
+            gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT | gst::SeekFlags::SNAP_NEAREST,
+            gst::SeekType::Set,
+            gst::ClockTime::from_nseconds(position.as_nanos() as _),
+            gst::SeekType::Set,
+            gst::ClockTime::NONE,
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn set_speed(&mut self, speed: f64) -> Result<(), Error> {
         let Some(position) = self.source.query_position::<gst::ClockTime>() else {
             return Err(Error::Caps);
@@ -684,6 +697,12 @@ impl Video {
     /// however, it is also slower. For most seeks (e.g., scrubbing) this is not needed.
     pub fn seek(&mut self, position: impl Into<Position>, accurate: bool) -> Result<(), Error> {
         self.get_mut().seek(position, accurate)
+    }
+
+    /// Jumps to the key frame that is nearest to a position, which is much cheaper than [`Video::seek`].
+    /// Key frames can be many seconds apart, so use it for previews only, like those while a slider moves.
+    pub fn seek_near(&mut self, position: Duration) -> Result<(), Error> {
+        self.get_mut().seek_near(position)
     }
 
     /// Set the playback speed of the media.
